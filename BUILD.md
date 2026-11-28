@@ -23,7 +23,7 @@ AIGC:
 - 环境：JDK 17、Android SDK 34、Gradle 8.2、AGP 8.2.0、Kotlin 1.9.20
 - 版本：`versionCode = GITHUB_RUN_NUMBER`，`versionName = <run>`
 - 产物：artifact `xvj-apk-<run>`，APK 文件名 `xvj-<run>.apk`
-- 最新成功构建：[Actions #376](https://github.com/mason909/xvj-apk/actions/runs/46126865795)，提交 `3c076fa`
+- 最新 CI、装机与验包状态：工作区 [自动状态台账](../STATUS.md)
 
 ### 必需 Secrets
 
