@@ -1,3 +1,9 @@
+---
+status: active
+last_verified: 2026-11-28
+source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
+---
+
 # 受控 VJ 动作（设备侧契约）
 
 > 状态：活跃。最后核对：2026-11-28。

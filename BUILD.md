@@ -1,4 +1,7 @@
 ---
+status: active
+last_verified: 2026-11-28
+source_of_truth: xvj-apk/.github/workflows/build.yml
 AIGC:
     ContentProducer: Minimax Agent AI
     ContentPropagator: Minimax Agent AI

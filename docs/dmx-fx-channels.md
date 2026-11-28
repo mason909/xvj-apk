@@ -1,3 +1,9 @@
+---
+status: active
+last_verified: 2026-11-28
+source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
+---
+
 # DMX512 特效通道表（XVJ 灯头规格书）
 
 > 状态：活跃。最后核对：2026-11-28。
