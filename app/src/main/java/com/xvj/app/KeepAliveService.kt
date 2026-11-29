@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileWriter
 import java.io.PrintWriter
 import java.io.RandomAccessFile
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -35,6 +36,8 @@ import java.util.concurrent.TimeUnit
 class KeepAliveService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val rebootExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var destroyed = false
     /** 已经排上延迟复活：等待期间不再重复排（检查每 60s 一拍，会反复看到同一具尸体） */
     private var revivePending = false
     private val check = object : Runnable {
@@ -68,7 +71,9 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         handler.removeCallbacks(check)
+        rebootExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -132,13 +137,28 @@ class KeepAliveService : Service() {
     }
 
     private fun doRevive(previousStreak: Int) {
-        revivePending = false
         // 等待期间用户点了退出：那是显式动作，不拉
-        if (File(filesDir, EXIT_MARKER).exists()) return
+        if (File(filesDir, EXIT_MARKER).exists()) {
+            revivePending = false
+            return
+        }
         // 连拉三次还起不来 = 系统级僵死，不是本进程被杀：再拉只会卡在同一处。
         // （#348 实况：audioserver 死锁后新实例能起、卡死在 WINDOW CREATE，除断电无解。）
         // 这种局面下 root 重启是唯一自救手段；限 30 分钟一次，防应用自身崩 → 重启 → 再崩的循环。
-        if (previousStreak >= 2 && tryRootReboot()) return
+        if (previousStreak >= 2) {
+            tryRootReboot { rebooted ->
+                if (!destroyed) {
+                    if (File(filesDir, EXIT_MARKER).exists()) revivePending = false
+                    else if (!rebooted) launchMain(previousStreak)
+                }
+            }
+            return
+        }
+        launchMain(previousStreak)
+    }
+
+    private fun launchMain(previousStreak: Int) {
+        revivePending = false
         try {
             // 带 HOME 类目：与同进程双实例去重（liveInstance 收摊）同一条入口，起错了栈也会被收掉
             startActivity(Intent(this, MainActivity::class.java).apply {
@@ -163,30 +183,67 @@ class KeepAliveService : Service() {
      * 系统僵死时的自救：root 重启。没有 root / su 没授权时命令会立刻非 0 退出，
      * 这里如实回 false，让调用方继续原来的拉起动作，冷却期也不消耗。
      */
-    private fun tryRootReboot(): Boolean {
+    private fun tryRootReboot(done: (Boolean) -> Unit) {
         val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
         val now = System.currentTimeMillis()
         val last = sp.getLong(KEY_LAST_REBOOT, 0)
         if (last > 0 && now - last < REBOOT_COOLDOWN_MS) {
             appendLog("保活：系统疑似僵死，但上次重启在 ${(now - last) / 60_000} 分钟前（冷却 " +
                 "${REBOOT_COOLDOWN_MS / 60_000} 分钟），改为继续拉起")
-            return false
+            handler.post { done(false) }
+            return
         }
-        return try {
-            appendLog("保活：连续拉起不生效，判定系统僵死，执行 root 重启")
-            val proc = Runtime.getRuntime().exec(arrayOf("/system/bin/su", "-c", "reboot"))
-            val exited = proc.waitFor(10, TimeUnit.SECONDS)
-            // reboot 正常会以 0 立刻退出；su 拒绝授权同样会退（非 0）—— 必须分清，别把没 root 当重启成功
-            val ok = exited && proc.exitValue() == 0
-            if (ok) {
-                sp.edit().putLong(KEY_LAST_REBOOT, now).commit()
-            } else {
-                appendLog("保活：root 重启未执行（无 root 或 su 拒绝），改为继续拉起")
+        appendLog("保活：连续拉起不生效，判定系统僵死，执行 root 重启")
+        try {
+            rebootExecutor.execute {
+                var process: Process? = null
+                val ok = try {
+                    process = Runtime.getRuntime().exec(arrayOf("/system/bin/su", "-c", "reboot"))
+                    val p = process!!
+                    val stdout = Thread {
+                        try { p.inputStream.bufferedReader().forEachLine { } } catch (e: Exception) {}
+                    }
+                    val stderr = Thread {
+                        try { p.errorStream.bufferedReader().forEachLine { } } catch (e: Exception) {}
+                    }
+                    val waiter = Thread {
+                        try { p.waitFor() } catch (e: InterruptedException) {}
+                    }
+                    listOf(stdout, stderr, waiter).forEach { it.isDaemon = true; it.start() }
+                    val completed = waiter.join(10, TimeUnit.SECONDS)
+                    if (!completed) {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) p.destroyForcibly()
+                        else p.destroy()
+                    }
+                    waiter.join(2, TimeUnit.SECONDS)
+                    stdout.join(1000)
+                    stderr.join(1000)
+                    val code = try { p.exitValue() } catch (e: IllegalThreadStateException) { -1 }
+                    completed && code == 0
+                } catch (e: Exception) {
+                    appendLog("保活：root 重启失败: ${e.message}")
+                    false
+                } finally {
+                    process?.let { p ->
+                        val running = try { p.exitValue(); false } catch (e: IllegalThreadStateException) { true }
+                        if (running) {
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) p.destroyForcibly()
+                            else p.destroy()
+                        }
+                        try { p.inputStream.close() } catch (e: Exception) {}
+                        try { p.errorStream.close() } catch (e: Exception) {}
+                        try { p.outputStream.close() } catch (e: Exception) {}
+                    }
+                }
+                if (ok) {
+                    sp.edit().putLong(KEY_LAST_REBOOT, now).commit()
+                } else {
+                    appendLog("保活：root 重启未执行（无 root 或 su 拒绝），改为继续拉起")
+                }
+                handler.post { if (!destroyed) done(ok) }
             }
-            ok
         } catch (e: Exception) {
-            appendLog("保活：root 重启失败: ${e.message}")
-            false
+            handler.post { done(false) }
         }
     }
 

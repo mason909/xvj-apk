@@ -96,7 +96,7 @@ class WallPanelLink(
         val gen = ++generation
         reading = true
         val parser = WallPanelParser(gapMs)
-        Thread({ readLoop(gen, parser) }, THREAD_NAME).start()
+        Thread({ readLoop(gen, stream, parser) }, THREAD_NAME).start()
         Log.i(TAG, "墙板串口已打开: $path")
         if (fails > 0) {
             onNotice("墙板串口已重新打开: $path（此前失败或中断 $fails 次）")
@@ -201,13 +201,14 @@ class WallPanelLink(
         }
     }
 
-    private fun readLoop(gen: Int, parser: WallPanelParser) {
-        val stream = input ?: return
+    private fun readLoop(gen: Int, stream: FileInputStream, parser: WallPanelParser) {
+        if (gen != generation || !reading) return
         configurePort(gen)
+        if (gen != generation || !reading) return
         val chunk = ByteArray(64)
         var broken: String? = null
         try {
-            while (reading) {
+            while (reading && gen == generation) {
                 val n = stream.available()
                 if (n <= 0) {
                     // 没有新字节 = 线路可能安静下来了，空闲断帧只在这个时机判（帧内的字节到达不给它机会切）
@@ -228,7 +229,7 @@ class WallPanelLink(
             }
         } catch (e: Exception) {
             // stop() 关流也会走到这里，所以只在还该读的时候才算异常中断
-            if (reading) broken = "串口读取中断: ${e.message}"
+            if (reading && gen == generation) broken = "串口读取中断: ${e.message}"
         }
         if (wantOpen && gen == generation) main.post { linkDropped(gen, broken) }
     }

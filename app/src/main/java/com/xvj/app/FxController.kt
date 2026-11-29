@@ -94,6 +94,8 @@ class FxController(
 
     /** 当前生效值（raw），snapshot/诊断用 */
     private val state = HashMap<FxKind, Int>()
+    /** 当前生效值最后由谁落地；DMX 首帧只记基线，不算取得画面所有权 */
+    private val appliedOwner = HashMap<FxKind, FxOwner>()
     /** DMX 各通道最近一次电平：判"DMX 持有"用，归零即让权 */
     private val dmxValue = HashMap<FxKind, Int>()
     /** DMX 去抖基准：上次真正施加的 raw */
@@ -127,19 +129,20 @@ class FxController(
         if (now - last < THROTTLE_MS) return FxResult.NoOp
         dmxApplied[kind] = raw
         dmxThrottleAt[kind] = now
-        return land(kind, raw)
+        return land(kind, raw, owner)
     }
 
     private fun applyRemote(kind: FxKind, raw: Int): FxResult {
         if (holdsByDmx(kind)) return FxResult.RejectedBusy
         if ((state[kind] ?: neutral(kind)) == raw) return FxResult.NoOp
-        return land(kind, raw)
+        return land(kind, raw, owner)
     }
 
-    private fun land(kind: FxKind, raw: Int): FxResult {
+    private fun land(kind: FxKind, raw: Int, owner: FxOwner): FxResult {
         val released = raw == 0 || (kind == FxKind.LOOP && raw < 128) ||
             (kind == FxKind.ROTATE && raw == 128)
         state[kind] = if (kind == FxKind.LOOP) (if (raw >= 128) 255 else 0) else raw
+        appliedOwner[kind] = owner
         when (kind) {
             FxKind.BLACKOUT -> sink.onBlackout(blackoutAlpha(raw))
             FxKind.STROBE -> sink.onStrobe(strobeHz(raw))
@@ -169,9 +172,20 @@ class FxController(
             emit(kind, 0)
         }
         dmxValue.clear()
+        appliedOwner.clear()
         dmxApplied.clear()
         dmxThrottleAt.clear()
         dmxSeen.clear()
+    }
+
+    /** 只释放远端特效，DMX 已落地的通道保留当前状态 */
+    fun clearRemote() {
+        for (kind in FxKind.values()) {
+            if (appliedOwner[kind] == FxOwner.DMX && holdsByDmx(kind)) continue
+            state[kind] = 0
+            appliedOwner.remove(kind)
+            emit(kind, 0)
+        }
     }
 
     /** 切幕/副屏热插拔/窗口重建后重放覆盖表 */

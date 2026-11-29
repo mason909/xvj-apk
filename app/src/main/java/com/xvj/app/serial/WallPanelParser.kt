@@ -50,7 +50,7 @@ class WallPanelParser(private val gapMs: Long = WallPanelParser.DEFAULT_GAP_MS) 
 
     /** 喂入一个字节（0~255）；凑齐一帧返回事件，否则 null。 */
     fun feed(b: Int, nowMs: Long): WallPanelEvent? {
-        if (len >= buf.size) return flush()  // 生字节堆满一帧还没断：先吐出去，别让脏字节顶掉新帧
+        if (len >= buf.size) drop(1)  // 丢弃最旧字节，给当前字节腾位置，不能把第 65 字节吞掉
         buf[len++] = b.toByte()
         lastByteAt = nowMs
         return tryParse()
@@ -77,7 +77,12 @@ class WallPanelParser(private val gapMs: Long = WallPanelParser.DEFAULT_GAP_MS) 
 
     private fun tryParse(): WallPanelEvent? {
         while (len > 0) {
-            val p = PROFILES[qi(buf[0])] ?: return null   // 未知帧头：交给空闲断帧
+            if (PROFILES[qi(buf[0])] == null) {
+                // 未知前缀不能挡住后面的已知帧头；只有后面也找不到时才整段交给空闲断帧
+                val next = (1 until len).firstOrNull { PROFILES[qi(buf[it])] != null } ?: return null
+                drop(next)
+            }
+            val p = PROFILES[qi(buf[0])] ?: return null
             if (len < p.length) return null
             if (!p.valid(buf)) {                          // 帧头认得、校验不过 = 上一字节是噪声，滑动一格重同步
                 drop(1)

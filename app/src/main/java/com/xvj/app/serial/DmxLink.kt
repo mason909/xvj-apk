@@ -70,7 +70,7 @@ class DmxLink(
         input = stream
         val gen = ++generation
         reading = true
-        Thread({ readLoop(gen) }, THREAD_NAME).start()
+        Thread({ readLoop(gen, stream) }, THREAD_NAME).start()
         Log.i(TAG, "DMX 串口已打开: $path")
         if (fails > 0) {
             onNotice("DMX 串口已重新打开: $path（此前失败或中断 $fails 次）")
@@ -144,9 +144,10 @@ class DmxLink(
         }
     }
 
-    private fun readLoop(gen: Int) {
-        val stream = input ?: return
+    private fun readLoop(gen: Int, stream: FileInputStream) {
+        if (gen != generation || !reading) return
         configurePort(gen)
+        if (gen != generation || !reading) return
         val chunk = ByteArray(64)
         val parser = DmxFrameParser()
         val raw = ByteArray(RAW_DIAG_BYTES)
@@ -155,7 +156,7 @@ class DmxLink(
         val startedAt = SystemClock.elapsedRealtime()
         var broken: String? = null
         try {
-            while (reading) {
+            while (reading && gen == generation) {
                 val n = stream.available()
                 if (n <= 0) {
                     if (!diagDone) {
@@ -185,7 +186,7 @@ class DmxLink(
                 }
             }
         } catch (e: Exception) {
-            if (reading) broken = "DMX 串口读取中断: ${e.message}"
+            if (reading && gen == generation) broken = "DMX 串口读取中断: ${e.message}"
         }
         if (wantOpen && gen == generation) main.post { linkDropped(gen, broken) }
     }

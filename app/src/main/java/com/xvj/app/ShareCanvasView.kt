@@ -474,6 +474,7 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
             try { dec.setOnFrameAvailableListener(null) } catch (e: Exception) { }
             // 趁上下文还活着先解绑：纹理名马上要删，留着一个指向死纹理的 attach 只是给驱动找茬
             try { dec.detachFromGLContext() } catch (e: Exception) { }
+            try { dec.release() } catch (e: Exception) { }
         }
         if (program != 0) { GLES20.glDeleteProgram(program); program = 0 }
         if (oesTexture != 0) { GLES20.glDeleteTextures(1, intArrayOf(oesTexture), 0); oesTexture = 0 }

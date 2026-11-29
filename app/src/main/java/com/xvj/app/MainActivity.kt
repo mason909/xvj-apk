@@ -212,7 +212,10 @@ import java.io.FileOutputStream
 import java.io.FileWriter
 import java.io.PrintWriter
 import java.io.RandomAccessFile
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 // CI 固定 keystore（XVJ_DEBUG_KEYSTORE）证书 DER 的 SHA-256；改动签名必须同步更新，否则设备端 OTA 校验会拒绝安装
@@ -351,6 +354,7 @@ class MainActivity : AppCompatActivity() {
     private var auxRoot: FrameLayout? = null
     /** 当前副屏的 displayId（-1 = 没有）：热插拔时靠它比对出"副屏在不在"的变化 */
     private var auxDisplayId = -1
+    private var auxDisplayKey = ""
     /** 墙板「全关」在副屏上的盖布：与主屏 panelBlackout 同一语义、各挂各的根 */
     private var auxPanelBlackout: View? = null
 
@@ -397,6 +401,8 @@ class MainActivity : AppCompatActivity() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
             size > 256
     }
+
+    private val cmdInFlight = HashSet<String>()
 
     private val fxSink = object : FxSink {
         override fun onBlackout(alpha: Float) {
@@ -531,7 +537,11 @@ class MainActivity : AppCompatActivity() {
     private val downloadExecutor = Executors.newFixedThreadPool(4)
     // 实时截图单独一条线程：素材同步常把 4 个下载坑占满，管理台那一下不该排队排到超时；
     // 单线程也顺带保证同一时刻只跑一张 screencap —— 两张 8K PNG 同时进内存没有意义。
-    private val shotExecutor = Executors.newSingleThreadExecutor()
+    // 队列只留一张待办，拥塞时明确拒绝，绝不把管理台连点攒成无界内存。
+    private val shotExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1)
+    )
+    @Volatile private var activeShotConnection: java.net.HttpURLConnection? = null
     /** MQTT 重连的排程线程：刻意与主线程分开，见 reconnectMQTT() */
     private val reconnectScheduler = Executors.newSingleThreadScheduledExecutor()
     private var statusTimerRunnable: Runnable? = null
@@ -547,12 +557,13 @@ class MainActivity : AppCompatActivity() {
 
     // 待安装的 APK：无"安装未知应用"权限时暂存，授权回来自动续装
     private var pendingInstallApk: File? = null
+    private var pendingInstallResult: ((Boolean) -> Unit)? = null
 
     // 续装权限复查用的延时队列（见 retryPendingInstall）， onDestroy 时清空
     private val installRetryHandler = Handler(Looper.getMainLooper())
 
-    // 正在处理的 OTA 版本号：同一版本的下载/确认框只允许一条流程，避免启动+连接+重连三路触发刷屏
-    private var otaBusyVersion: String? = null
+    // 正在处理的 OTA 版本号：原子占用，避免不同版本并发覆盖同一缓存包
+    private val otaBusyVersion = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
     // root 静默安装可用性三态缓存（null = 还没探过）：见 silentInstallReady()，一次进程只验一次
     private var rootSuUsable: Boolean? = null
@@ -563,8 +574,16 @@ class MainActivity : AppCompatActivity() {
         val roomId: String,
         val folderMappingsFallback: org.json.JSONObject,
         val scenes: org.json.JSONObject?,
-        val rev: String
+        val rev: String,
+        val generation: Long
     )
+    @Volatile private var syncGeneration = 0L
+    @Volatile private var syncingRoomId = ""
+    @Volatile private var authorizedRoomId = ""
+    /** 持久会话补投的命令先在这里等本轮注册/鉴权；队列与放行闸门统一由该锁保护 */
+    private val pendingMqttCommandLock = Any()
+    private val pendingMqttCommands = mutableListOf<String>()
+    private var mqttCommandAuthReady = false
     /** 正在跑对账的房间；同房间新的一轮只记进 syncPending，不并发下载同一批文件 */
     private val syncInFlight = mutableSetOf<String>()
     /** 在飞期间收到的后指令：每个房间只留最后一条（服务端只会朝一个目标收敛，中间的都没意义） */
@@ -573,6 +592,7 @@ class MainActivity : AppCompatActivity() {
     private val syncLock = Any()
     /** 本机已应用的 scenes 结构指纹：同指纹不再全量重建（重建会打断正在播的视频） */
     private var appliedScenesFp: String? = null
+    @Volatile private var sceneGeneration = 0L
     /**
      * 屏上画面所依据的那份 scenes（全量重建/实时更新最后应用的那份载荷，不是"最新收到的配置"）。
      * 墙板按学习帧切窗要拿它查绑定表与 windows —— 现场高频操作，不在主线程重读 prefs 里那份 JSON。
@@ -641,6 +661,12 @@ class MainActivity : AppCompatActivity() {
         private const val SHOT_MAX_WIDTH = 1280
         private const val SHOT_JPEG_QUALITY = 55
         private const val SHOT_TIMEOUT_MS = 15000L
+        /** 与服务端一次性令牌 TTL 对齐；排队任务拿迟到后再执行也必须先过期 */
+        private const val SHOT_TOKEN_TTL_MS = 60000L
+        /** 杀进程后关流、等 reader/waiter 收尾的短上限，避免清理自己再无限等 */
+        private const val SHOT_CLEANUP_MS = 2000L
+        /** 与服务端 SHOT_ID_RE 同口径；upload_url 必须钉死本机 canonical deviceId */
+        private val SHOT_DEVICE_ID_RE = Regex("^[0-9a-fA-F]{8,128}$")
         /** HDMI IN 采集要相机权限：申请回调的请求码（见 ensureHdmiPermission / onRequestPermissionsResult） */
         private const val REQ_HDMI_CAMERA = 0x4A31
         // 订阅用的通配符主题在 connectMQTT() 里按 deviceId 拼具体路径，不再用常量
@@ -1122,6 +1148,12 @@ class MainActivity : AppCompatActivity() {
 
         // 回读上次已应用的配置版本：心跳一上来就能报 rev，服务端据此判断房间真值有没有比本机新
         appliedRev = prefs.getString("applied_rev", "") ?: ""
+        // 房间缓存不能脱离 last_authorized 单独放行；本轮 MQTT 命令仍须等新的鉴权回执。
+        authorizedRoomId = if (prefs.getBoolean("last_authorized", false)) {
+            prefs.getString("authorized_room_id", "")?.takeIf { it.isNotBlank() } ?: ""
+        } else {
+            ""
+        }
 
         // 输出基准要在冷启动摆画面前就位：restoreCachedScenes 拿缓存的 scenes 直接建窗，
         // 尺子还没恢复就会按 1920×1080 铺一遍、等载荷来了再重铺（域外值当没设，同 applyOutputField）
@@ -1733,6 +1765,7 @@ class MainActivity : AppCompatActivity() {
             logToFile("DMX 串口参数改为 $path @$baud，重开链路", "INFO", "DMX", "CONFIG")
             it.stop()
             dmxLink = null
+            mqttHandler.post { fx.releaseAll() }
         }
         dmxPrev = null
         dmxLastFrameAtMs = 0L
@@ -1749,7 +1782,11 @@ class MainActivity : AppCompatActivity() {
                 Log.i(TAG, "DMX 串口: $msg")
                 logToFile(msg, "INFO", "DMX", "LINK")
             },
-        ).also { it.start() }
+        ).also {
+            it.start()
+            // 从开流起给看护一个完整收帧周期，避免刚重开就沿用旧时刻误报 LOST
+            dmxLastFrameAtMs = SystemClock.elapsedRealtime()
+        }
     }
 
     /** 本机等 DMX 副板的串口节点：与墙板同一把尺，默认 /dev/ttyS4（小麦 x9/x10 机型的副板口） */
@@ -2318,6 +2355,7 @@ class MainActivity : AppCompatActivity() {
                 applyLogoGrid()
             }
             override fun onPlayerError(error: PlaybackException) {
+                if (layer.player !== p) return
                 logToFile("LOGO 播放器错误: ${error.errorCodeName} ${error.message ?: ""}", "ERROR", "WINDOW", "LOGO")
                 scheduleLogoRetry(layer, file, error.errorCodeName)
             }
@@ -2727,6 +2765,63 @@ class MainActivity : AppCompatActivity() {
         null -> null
     }
 
+    /**
+     * 持久会话会在 subscribe/register 之前补投离线命令。本轮鉴权未确认前只入队，不执行；
+     * 队列最多 32 条，溢出时丢最旧，保留后面的收敛状态。锁一直护到重放结束，避免新命令插队。
+     */
+    private fun handleMqttCommand(payload: String) {
+        synchronized(pendingMqttCommandLock) {
+            if (isDestroyed || isFinishing) return
+            if (!mqttCommandAuthReady) {
+                if (pendingMqttCommands.size >= 32) {
+                    pendingMqttCommands.removeAt(0)
+                    logToFile("MQTT 待鉴权命令队列已满，丢弃最旧命令", "WARN", "MQTT", "COMMAND")
+                }
+                pendingMqttCommands.add(payload)
+                return
+            }
+            executeAuthorizedMqttCommand(payload)
+        }
+    }
+
+    /** 带 room_id 的命令必须命中当前授权房；缺失 room_id 的旧式 delete_material 仍可执行。 */
+    private fun executeAuthorizedMqttCommand(payload: String) {
+        val cmd = try {
+            JSONObject(payload)
+        } catch (e: Exception) {
+            handleCommand(payload) // 交给既有入口记录 malformed JSON
+            return
+        }
+        if (cmd.has("room_id")) {
+            val commandRoom = cmd.optString("room_id", "")
+            if (commandRoom.isBlank() || authorizedRoomId.isBlank() || commandRoom != authorizedRoomId) {
+                logToFile("拒绝跨房命令: action=${cmd.optString("action", "")} room=$commandRoom authorized=$authorizedRoomId",
+                    "WARN", "MQTT", "COMMAND")
+                val cmdId = cmd.optString("cmd_id", "")
+                if (cmdId.isNotEmpty()) publishAck(cmdId, false, "ROOM_MISMATCH")
+                return
+            }
+        }
+        handleCommand(payload)
+    }
+
+    /** 断线时关闭放行但保留队列；重连后的本轮 auth_result 会再次按顺序重放。 */
+    private fun closeMqttCommandGate(clearPending: Boolean) {
+        synchronized(pendingMqttCommandLock) {
+            mqttCommandAuthReady = false
+            if (clearPending) pendingMqttCommands.clear()
+        }
+    }
+
+    private fun replayPendingMqttCommands() {
+        synchronized(pendingMqttCommandLock) {
+            if (!mqttCommandAuthReady) return
+            while (pendingMqttCommands.isNotEmpty()) {
+                executeAuthorizedMqttCommand(pendingMqttCommands.removeAt(0))
+            }
+        }
+    }
+
     // 【A-02】 MQTT 连接
     // @tag: connectMQTT mqtt连接 broker连接
     /**
@@ -2742,6 +2837,7 @@ class MainActivity : AppCompatActivity() {
      *     中间态重放一遍也不改变结果：update_windows 幂等、素材同步按房间去重后只对账一次）。
      */
     private fun connectMQTT() {
+        closeMqttCommandGate(clearPending = false)
         downloadExecutor.submit {
             try {
                 Log.d(TAG, "Connecting to MQTT: $mqttServer")
@@ -2763,6 +2859,7 @@ class MainActivity : AppCompatActivity() {
                 // P4 fix: 连接成功/失败通过 setCallback + isConnected 标志判断
                 mqttClient?.setCallback(object : MqttCallback {
                     override fun connectionLost(cause: Throwable?) {
+                        closeMqttCommandGate(clearPending = false)
                         Log.w(TAG, "MQTT Connection Lost: ${cause?.message}")
                         logToFile("MQTT Connection Lost: ${cause?.message}")
                         mqttHandler.post {
@@ -2782,7 +2879,7 @@ class MainActivity : AppCompatActivity() {
                             if (topic == AUTH_TOPIC) {
                                 handleAuthResponse(payload)
                             } else {
-                                handleCommand(payload)
+                                handleMqttCommand(payload)
                             }
                         } catch (e: Exception) {
                             Log.e(TAG, "Error handling message: ${e.message}")
@@ -2800,7 +2897,9 @@ class MainActivity : AppCompatActivity() {
                     onMqttConnected()  // P4 fix: 重置退避计数器
                     mqttClient?.subscribe(commandTopic, 1)
                     mqttClient?.subscribe(AUTH_TOPIC, 1)
-                    registerDevice()
+                    if (registerDevice()) {
+                        Log.d(TAG, "MQTT: 注册完成，等待本轮 auth_result 后放行离线命令")
+                    }
                     // 通道一通就先还旧账：上一次是怎么死的，全靠这几行
                     flushPreviousSessionLog()
                     mqttHandler.post {
@@ -2841,7 +2940,7 @@ class MainActivity : AppCompatActivity() {
      * 随后立即发一次 online 并起 30s 心跳。
      * 授权结果不在这里回，由服务端另发 xvj/auth/response（见 handleAuthResponse）。
      */
-    private fun registerDevice() {
+    private fun registerDevice(): Boolean {
         try {
             val registerTopic = "xvj/device/register"
             val payload = JSONObject().apply {
@@ -2861,9 +2960,11 @@ class MainActivity : AppCompatActivity() {
             sendStatus("online")
             // 启动定时发送状态
             startStatusTimer()
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to register device: ${e.message}")
             logToFile("注册设备失败: ${e.message}")
+            return false
         }
     }
 
@@ -2947,6 +3048,8 @@ class MainActivity : AppCompatActivity() {
         statusTimerRunnable?.let { statusHandler.removeCallbacks(it) }
         statusTimerRunnable = object : Runnable {
             override fun run() {
+                // 保活信标只证明本进程活着，不与 MQTT 连通性绑定；断网不能触发 :keepalive 误复活
+                touchAlive()
                 if (mqttClient?.isConnected == true) {
                     sendStatus("online")
                 }
@@ -2969,8 +3072,7 @@ class MainActivity : AppCompatActivity() {
      * 处理 xvj/auth/response 上的两类载荷：auth_result（授权结果，成功即带 scenes 直接渲染窗口）
      * 与 deauthorize（远程废止，回到未授权态并播欢迎视频）。
      * ⚠️ AUTH_TOPIC 是全设备共享广播，所以开头那道 device_id 校验是唯一的隔离手段：
-     *    targetId 非空且既不是本机 deviceId 也不是指纹 → 直接忽略；deauthorize 缺 targetId 也忽略。
-     *    targetId 为空串的 auth_result 例外放行（老服务端不回带 id）。
+     *    targetId 非空且既不是本机 deviceId 也不是指纹 → 直接忽略；缺失目标也一律忽略。
      * 每次注册后服务端都会回一份。冷启动的画面不等这份回执 —— 上次是授权态时 onCreate 会先用
      * scenes_json 缓存开播（restoreCachedScenes），这里只负责按真值校正；last_authorized 就是那道闸门。
      */
@@ -2980,12 +3082,8 @@ class MainActivity : AppCompatActivity() {
             val action = resp.optString("action", "")
             // AUTH_TOPIC 是全设备共享的广播通道，device_id 才是目标；不校验会把别台设备的废止/授权照单执行
             val targetId = resp.optString("device_id", "")
-            if (targetId.isNotEmpty() && targetId != deviceId && targetId != deviceFingerprint) {
+            if (targetId.isEmpty() || (targetId != deviceId && targetId != deviceFingerprint)) {
                 Log.d(TAG, "忽略非本机 auth 广播: $action -> $targetId")
-                return
-            }
-            if (action == "deauthorize" && targetId.isEmpty()) {
-                Log.w(TAG, "忽略无目标设备的废止广播")
                 return
             }
             when (action) {
@@ -2999,9 +3097,34 @@ class MainActivity : AppCompatActivity() {
                     val scenes = resp.optJSONObject("scenes")
                     val rev = resp.optString("rev", "")
 
+                    if (authorized && roomId.isBlank()) {
+                        logToFile("授权结果缺少房间，已忽略", "WARN", "AUTH")
+                        return
+                    }
+                    if (authorized) {
+                        synchronized(pendingMqttCommandLock) {
+                            if (isDestroyed || isFinishing) return
+                            // 切房后旧房的积压命令全部作废；同房重连只重放，不丢命令。
+                            if (authorizedRoomId != roomId) pendingMqttCommands.clear()
+                            authorizedRoomId = roomId
+                            prefs.edit().putBoolean("last_authorized", true)
+                                .putString("authorized_room_id", roomId).apply()
+                            mqttCommandAuthReady = true
+                        }
+                    } else {
+                        synchronized(pendingMqttCommandLock) {
+                            if (isDestroyed || isFinishing) return
+                            mqttCommandAuthReady = false
+                            pendingMqttCommands.clear()
+                            authorizedRoomId = ""
+                            prefs.edit().putBoolean("last_authorized", false)
+                                .putString("authorized_room_id", "").apply()
+                        }
+                        cancelRoomSync()
+                    }
+
                     mqttHandler.post {
                         if (authorized) {
-                            prefs.edit().putBoolean("last_authorized", true).apply()
                             setStatus("已授权 · 房间 $roomId", STATUS_ACK_MS)
                             // 停止欢迎视频等旧播放器
                             releasePlayer()
@@ -3073,19 +3196,26 @@ class MainActivity : AppCompatActivity() {
                                 requestRoomMaterialSync(roomId, folderMappings ?: org.json.JSONObject(), scenes, rev)
                             }
                         } else {
-                            prefs.edit().putBoolean("last_authorized", false).apply()
                             setStatus("设备未授权")
                             // 切欢迎视频（playWelcomeVideo 会连旧窗口一起清掉）
                             showUnauthorizedAlert(message)
                         }
                     }
+                    if (authorized) replayPendingMqttCommands()
                 }
                 "deauthorize" -> {
-                    // 被远程废掉
+                    // 被远程废掉：先关命令闸门并作废积压，再切欢迎画面。
                     logToFile("本机被废止: $targetId ${resp.optString("message", "")}", "ERROR", "AUTH")
+                    synchronized(pendingMqttCommandLock) {
+                        if (isDestroyed || isFinishing) return
+                        mqttCommandAuthReady = false
+                        pendingMqttCommands.clear()
+                        authorizedRoomId = ""
+                        prefs.edit().putBoolean("last_authorized", false)
+                            .putString("authorized_room_id", "").apply()
+                    }
+                    cancelRoomSync()
                     mqttHandler.post {
-                        // 撤掉冷启动缓存的放行标志：下次开机不再拿这份已失效的画面抢先播
-                        prefs.edit().putBoolean("last_authorized", false).apply()
                         setStatus("设备已被远程废止")
                         showUnauthorizedAlert("设备已被远程废止，请联系管理员")
                     }
@@ -3222,10 +3352,50 @@ class MainActivity : AppCompatActivity() {
      * ⚠️ 没有 "sync"：服务端的 action:'sync' 只是 HTTP 入参，publish 前已改写成 sync_room_materials
      */
     private fun handleCommand(json: String) {
+        var activeCmdId = ""
         try {
             val cmd = JSONObject(json)
             val action = cmd.getString("action")
             val cmdId = cmd.optString("cmd_id", "")
+            activeCmdId = cmdId
+            if (action in setOf("sync_room_materials", "update_windows")) {
+                val commandRoom = cmd.optString("room_id", "")
+                if (commandRoom.isEmpty() ||
+                    (authorizedRoomId.isNotEmpty() && commandRoom != authorizedRoomId)
+                ) {
+                    logToFile("拒绝跨房或缺失房间标识的命令: $action room=$commandRoom authorized=$authorizedRoomId",
+                        "WARN", "MQTT", "COMMAND")
+                    if (cmdId.isNotEmpty()) publishAck(cmdId, false, "ROOM_MISMATCH")
+                    return
+                }
+            } else if (action == "delete_material") {
+                val commandRoom = cmd.optString("room_id", "")
+                if (commandRoom.isNotEmpty() && authorizedRoomId.isNotEmpty() && commandRoom != authorizedRoomId) {
+                    logToFile("拒绝跨房素材删除命令: room=$commandRoom authorized=$authorizedRoomId",
+                        "WARN", "MQTT", "COMMAND")
+                    if (cmdId.isNotEmpty()) publishAck(cmdId, false, "ROOM_MISMATCH")
+                    return
+                }
+            }
+            if (cmdId.isNotEmpty()) {
+                // 命令来在 Paho 线程、回执写主线程，缓存与在途集合共用一把锁
+                var duplicatePayload: String? = null
+                synchronized(cmdAckCache) {
+                    duplicatePayload = cmdAckCache[cmdId]
+                    if (duplicatePayload == null && !cmdInFlight.add(cmdId)) return
+                }
+                if (duplicatePayload != null) {
+                    logToFile("命令 $cmdId 重复下发，回放缓存回执", "INFO", "MQTT", "ACK")
+                    publishAckPayload(duplicatePayload!!)
+                    return
+                }
+                val ts = cmd.optLong("ts", 0L)
+                val ttl = cmd.optLong("ttl_ms", 0L)
+                if (ts > 0 && ttl > 0 && System.currentTimeMillis() - ts > ttl) {
+                    publishAck(cmdId, false, "TIMEOUT")
+                    return
+                }
+            }
             logToFile("收到命令: $action", "INFO", "MQTT", "COMMAND")
             var ackDone = false
             /** 同步路径的收尾回执；异步分支自己 publishAck 并先把 ackDone 置真 */
@@ -3233,22 +3403,6 @@ class MainActivity : AppCompatActivity() {
                 if (cmdId.isEmpty() || ackDone) return
                 ackDone = true
                 publishAck(cmdId, ok, err)
-            }
-            if (cmdId.isNotEmpty()) {
-                // 命令来在 Paho 线程、回执写主线程，同一张 LRU 两处碰，读写统一加锁
-                val cached = synchronized(cmdAckCache) { cmdAckCache[cmdId] }
-                if (cached != null) {
-                    logToFile("命令 $cmdId 重复下发，回放缓存回执", "INFO", "MQTT", "ACK")
-                    publishAckPayload(cached)
-                    return
-                }
-                val ts = cmd.optLong("ts", 0L)
-                val ttl = cmd.optLong("ttl_ms", 0L)
-                if (ts > 0 && ttl > 0 && System.currentTimeMillis() - ts > ttl) {
-                    ackDone = true
-                    publishAck(cmdId, false, "TIMEOUT")
-                    return
-                }
             }
 
             when (action) {
@@ -3299,10 +3453,22 @@ class MainActivity : AppCompatActivity() {
                     val shotToken = cmd.optString("token")
                     if (uploadUrl.isEmpty() || shotToken.isEmpty()) {
                         logToFile("实时截图：命令缺 upload_url/token（服务端未补全），已忽略", "WARN", "SYNC", "SCREENSHOT")
+                        ack(false, "INVALID_SCREENSHOT")
                     } else if (!isTrustedServerUrl(uploadUrl)) {
                         logToFile("实时截图：上传地址不是本站，已拒绝: $uploadUrl", "ERROR", "SYNC", "SCREENSHOT")
+                        ack(false, "UNTRUSTED_URL")
                     } else {
-                        shotExecutor.execute { captureAndUploadScreenshot(uploadUrl, shotToken) }
+                        // 服务端令牌签发后 60 秒失效；从收命令起计时，排队期间也消耗寿命。
+                        val deadline = SystemClock.elapsedRealtime() + SHOT_TOKEN_TTL_MS
+                        ackDone = true
+                        try {
+                            shotExecutor.execute {
+                                captureAndUploadScreenshot(uploadUrl, shotToken, deadline, cmdId)
+                            }
+                        } catch (e: RejectedExecutionException) {
+                            logToFile("实时截图：截图队列已满或已关闭，拒绝新任务", "WARN", "SYNC", "SCREENSHOT")
+                            publishAck(cmdId, false, "BUSY")
+                        }
                     }
                 }
                 // 副屏开关（管理台设备卡「副屏」）：APK 写 DRM 连接器状态 + /data/xvj-edp.on 标记，
@@ -3310,7 +3476,14 @@ class MainActivity : AppCompatActivity() {
                 "secondary_display" -> {
                     val on = cmd.optBoolean("on", false)
                     logToFile("副屏开关：${if (on) "开启" else "关闭"} 1080/eDP 显示链", "INFO", "MQTT", "DISPLAY")
-                    Thread { if (applySecondaryDisplay(on)) mqttHandler.post { sendStatus("online") } }.start()
+                    Thread {
+                        if (applySecondaryDisplay(on)) {
+                            mqttHandler.post {
+                                onAuxDisplaysChanged("副屏开关")
+                                sendStatus("online")
+                            }
+                        }
+                    }.start()
                 }
                 "config" -> {
                     // 更新配置
@@ -3408,10 +3581,9 @@ class MainActivity : AppCompatActivity() {
                             applyOutputField(cmd)
                             // LOGO 落账先于 applyLiveWindowUpdate：它收尾按新配置刷 LOGO 层
                             applyLogoField(cmd)
-                            applyLiveWindowUpdate(scenes)
-                            // 服务端只在"素材映射没变、只有窗口变了"时走这条通道，
-                            // 所以几何应用完就等于配置已落地，rev 可以直接记账
-                            markAppliedRev(rev)
+                            if (applyLiveWindowUpdate(scenes)) markAppliedRev(rev)
+                            else logToFile("窗口更新尚未落地，rev 等待对账补发 (rev=$rev)",
+                                "WARN", "WINDOW", "CONFIG")
                         }
                     } else {
                         logToFile("update_windows: scenes 为空，忽略", "WARN", "WINDOW", "CONFIG")
@@ -3446,6 +3618,7 @@ class MainActivity : AppCompatActivity() {
                                 android.widget.Toast.makeText(this, "更新来源不明，已拒绝", android.widget.Toast.LENGTH_LONG).show()
                             }
                             // 验证失败，跳过
+                            ack(false, "UNTRUSTED_URL")
                             return
                         }
 
@@ -3456,10 +3629,16 @@ class MainActivity : AppCompatActivity() {
                                 android.widget.Toast.makeText(this, "正在下载更新: $version", android.widget.Toast.LENGTH_LONG).show()
                             } catch(e: Exception) {}
                         }
-                        // 下载并提示用户安装（云端命令现已携带 md5）
-                        downloadAndInstall(url, version, cmd.optString("md5", null))
+                        ackDone = true
+                        val started = downloadAndInstall(
+                            url, version, cmd.optString("md5", null), serverCode
+                        ) { ok -> publishAck(cmdId, ok, if (ok) null else "OTA_FAILED") }
+                        if (!started) publishAck(cmdId, false, "OTA_BUSY")
                     } else if (serverCode <= VERSION_CODE) {
                         Log.d(TAG, "OTA: 当前已是最新版本 ($VERSION_CODE >= $serverCode)")
+                    } else {
+                        logToFile("OTA更新被拒绝：下载地址为空", "WARN")
+                        ack(false, "INVALID_URL")
                     }
                 }
                 "set_debug" -> {
@@ -3484,10 +3663,12 @@ class MainActivity : AppCompatActivity() {
                     // DMX512 副板总闸/串口的手动开关（云端 roomDmxFields 变化时补一枪）。
                     // 同 set_wallpanel：临时值，房间 config.dmx_* 才是真相，下一次载荷按它覆盖。
                     val enabled = cmd.optBoolean("dmx_enabled", false)
-                    applyDmxFields(cmd)
-                    applyDmxEnabled(enabled)
-                    Log.d(TAG, "set_dmx: enabled=$enabled")
-                    logToFile("DMX 开关变更: enabled=$enabled 串口=${dmxPath()} 波特率=${dmxBaud()}", "INFO", "DMX", "CONFIG")
+                    mqttHandler.post {
+                        applyDmxFields(cmd)
+                        applyDmxEnabled(enabled)
+                        Log.d(TAG, "set_dmx: enabled=$enabled")
+                        logToFile("DMX 开关变更: enabled=$enabled 串口=${dmxPath()} 波特率=${dmxBaud()}", "INFO", "DMX", "CONFIG")
+                    }
                 }
                 "set_window_names" -> {
                     // 窗口名浮层的手动开关（管理台打开/关掉「窗口配置」时由云端漏斗补一枪）。
@@ -3592,8 +3773,8 @@ class MainActivity : AppCompatActivity() {
                 "fx_clear" -> {
                     ackDone = true
                     mqttHandler.post {
-                        fx.releaseAll()
-                        logToFile("远端特效全部释放", "INFO", "FX", "CLEAR")
+                        fx.clearRemote()
+                        logToFile("远端特效全部释放（DMX 持有状态保留）", "INFO", "FX", "CLEAR")
                         publishAck(cmdId, true)
                     }
                 }
@@ -3665,6 +3846,10 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "Command parse error: ${e.message}")
             logToFile("命令处理异常: ${e.message}", "ERROR", "MQTT", "COMMAND")
+            val needsErrorAck = activeCmdId.isNotEmpty() && synchronized(cmdAckCache) {
+                cmdInFlight.remove(activeCmdId) && !cmdAckCache.containsKey(activeCmdId)
+            }
+            if (needsErrorAck) publishAck(activeCmdId, false, "ERROR")
         }
     }
 
@@ -3684,7 +3869,8 @@ class MainActivity : AppCompatActivity() {
         val destFile: File,
         val url: String,
         val filename: String,
-        val size: Long
+        val size: Long,
+        val md5: String = ""
     )
 
     /**
@@ -3700,6 +3886,13 @@ class MainActivity : AppCompatActivity() {
     /** 一轮下载计划的执行汇总：written=真落地了几个，failed=没拿到几个 */
     private data class PlanResult(val written: Int, val failed: Int)
 
+    /** 计划阶段只收集动作；旧文件等全部新素材校验通过后才允许删除 */
+    private class SyncPlan(
+        val tasks: MutableList<SyncTask> = ArrayList(),
+        val obsolete: MutableList<File> = ArrayList(),
+        var failed: Int = 0
+    )
+
     /**
      * 素材同步的唯一入口，按房间做在飞去重：
      * 该房间已有一轮对账在跑时，这次请求只被记成"最后待补跑的那一份"（同房间互相覆盖，中间态没有意义），
@@ -3713,10 +3906,19 @@ class MainActivity : AppCompatActivity() {
         scenes: org.json.JSONObject?,
         rev: String
     ) {
-        val req = SyncRequest(roomId, folderMappingsFallback, scenes, rev)
+        if (roomId.isEmpty() || isDestroyed) return
+        val req = synchronized(syncLock) {
+            if (syncingRoomId != roomId) {
+                syncGeneration++
+                syncingRoomId = roomId
+                syncInFlight.clear()
+                syncPending.clear()
+            }
+            SyncRequest(roomId, folderMappingsFallback, scenes, rev, syncGeneration)
+        }
         var start = false
         synchronized(syncLock) {
-            start = syncInFlight.add(roomId)   // add 返回 false == 这个房间已经有一轮在飞
+            start = syncInFlight.add(roomId)
             if (!start) syncPending[roomId] = req
         }
         if (!start) {
@@ -3727,13 +3929,27 @@ class MainActivity : AppCompatActivity() {
         downloadExecutor.submit { runRoomSyncLoop(req) }
     }
 
+    private fun isCurrentSync(req: SyncRequest): Boolean =
+        !isDestroyed && req.generation == syncGeneration && req.roomId == syncingRoomId
+
+    private fun cancelRoomSync() {
+        synchronized(syncLock) {
+            syncGeneration++
+            syncingRoomId = ""
+            syncInFlight.clear()
+            syncPending.clear()
+        }
+    }
+
     /** 工作线程：跑一轮 → 看有没有并进来的后指令 → 有就再跑一轮，直到追平（同一时刻每房间只有一个循环在飞） */
     private fun runRoomSyncLoop(first: SyncRequest) {
         var round = first
-        while (true) {
+        while (isCurrentSync(round)) {
             doRoomMaterialSync(round)
+            if (!isCurrentSync(round)) return
             var next: SyncRequest? = null
             synchronized(syncLock) {
+                if (!isCurrentSync(round)) return
                 val n = syncPending.remove(round.roomId)
                 // rev 已经应用过了 ⇒ 这条是重复触发，不必再跑；rev 为空的（手工指令/老服务端）无从判断，照常跑。
                 // appliedRev 由主线程写、这里读，最坏是多补一轮，不会漏。
@@ -3765,6 +3981,7 @@ class MainActivity : AppCompatActivity() {
     private fun doRoomMaterialSync(req: SyncRequest) {
         val roomId = req.roomId
         val scenes = req.scenes
+        if (!isCurrentSync(req)) return
         try {
             if (scenes != null) {
                 prefs.edit().putString("scenes_json", scenes.toString()).apply()
@@ -3776,19 +3993,34 @@ class MainActivity : AppCompatActivity() {
             // 拉取失败返回 null：保持本地现状中止本轮，绝不进入清空分支
             val allMaterials = fetchRoomMaterials(roomId)
             if (allMaterials == null) {
-                hideSyncProgress()   // fetchRoomMaterials 内部已把状态文字改成失败文案，这里只收条
+                hideSyncProgress()
                 return
             }
+            if (!isCurrentSync(req)) return
 
-            val plan = ArrayList<SyncTask>()
-            plan.addAll(syncSceneFolders("A", fmA, allMaterials))
-            plan.addAll(syncSceneFolders("B", fmB, allMaterials))
-            if (plan.isEmpty()) logToFile("素材对账完成: 无需下载（映射内素材本地已齐）")
-            val res = runDownloadPlan(plan)
-            val complete = res.failed == 0
+            val plan = SyncPlan()
+            val planA = syncSceneFolders("A", fmA, allMaterials)
+            val planB = syncSceneFolders("B", fmB, allMaterials)
+            plan.tasks.addAll(planA.tasks)
+            plan.tasks.addAll(planB.tasks)
+            plan.obsolete.addAll(planA.obsolete)
+            plan.obsolete.addAll(planB.obsolete)
+            plan.failed = planA.failed + planB.failed
+            if (plan.tasks.isEmpty()) logToFile("素材对账完成: 无需下载（映射内素材本地已齐）")
+            val res = runDownloadPlan(plan.tasks) { isCurrentSync(req) }
+            val failures = res.failed + plan.failed
+            var deleteFailures = 0
+            if (!isCurrentSync(req)) return
+            if (failures == 0) {
+                for (file in plan.obsolete) {
+                    clearMaterialCache(file)
+                    if (file.exists() && !file.delete()) deleteFailures++
+                }
+            }
+            val complete = failures == 0 && deleteFailures == 0
             // 完成是回执，亮一下就走；有失败就常驻到下一次状态覆盖（那才是要人处理的）
             if (complete) hideSyncProgress("素材同步完成", STATUS_ACK_MS)
-            else hideSyncProgress("素材同步未完成：${res.failed} 个文件未落地")
+            else hideSyncProgress("素材同步未完成：${failures + deleteFailures} 项未落地")
 
             // 下载过东西不再当成"必须整屏重建"的理由：新素材落进哪一格，applySceneChangesInPlace 就
             // 逐窗比一遍磁盘清单（playlistStale），只给那一格换清单，播放器和 surface 一个都不动。
@@ -3797,28 +4029,25 @@ class MainActivity : AppCompatActivity() {
             // 白闪是不闪了，但每次推素材整屏重建一次 —— 台架实测每重建一次内核侧净漏 ~97MB dma-buf
             // 且不归还，十几次就把 4GB 的板子顶到 lmkd 开杀（现场表现是"推素材时 APP 闪退"）。
             mqttHandler.post {
+                if (!isCurrentSync(req)) return@post
                 val scenesToApply = scenes ?: prefs.getString("scenes_json", null)?.let {
                     try { org.json.JSONObject(it) } catch (e: Exception) { null }
                 }
                 if (scenesToApply != null) {
+                    var applied = false
                     try {
-                        // refreshIfStale 与 written 无关：服务端删素材/清映射时本轮一个字节都不下，
-                        // 但清单同样过期。没变的那几格 playlistStale 不响，换来的是"只换 0 路"。
-                        applySceneConfigs(scenesToApply, refreshIfStale = true)
+                        applied = applySceneConfigs(scenesToApply, refreshIfStale = true)
                     } catch (e: Exception) {
                         Log.e(TAG, "applySceneConfigs 失败: ${e.message}")
                     }
+                    if (complete && applied) markAppliedRev(req.rev)
+                    else logToFile("本轮素材或场景尚未完全落地，rev 不记账，等待对账补发 (rev=${req.rev})",
+                        "WARN", "SYNC", "REV")
+                } else if (complete) {
+                    markAppliedRev(req.rev)
                 }
-                // rev 记账 = 向服务端承诺"本机已经追平这个配置指纹"，所以只在整轮真的落地后才报：
-                // 素材齐（无失败）、窗口已按新配置重建。有任何一个文件没下来就不报，
-                // 让心跳对账（服务端 REV_RECONCILE_MIN_INTERVAL 节流）在下一轮补发时重试。
-                // 以前的写法是无条件 markAppliedRev —— 下载全失败也报追平，服务端从此闭嘴，
-                // 现场表现就是"房间永远少几个素材，点同步也没反应"，只能改一次配置才会再试。
-                if (complete) markAppliedRev(req.rev)
-                else logToFile("本轮 ${res.failed} 个素材未落地，rev 不记账，等待对账补发 (rev=${req.rev})",
-                    "WARN", "SYNC", "REV")
             }
-            logToFile("房间素材同步完成: " + roomId + (if (complete) "" else "（部分失败 ${res.failed}）"))
+            logToFile("房间素材同步完成: " + roomId + (if (complete) "" else "（部分失败 ${failures + deleteFailures}）"))
         } catch (e: Exception) {
             Log.e(TAG, "Room materials sync error: " + e.message)
             logToFile("房间素材同步异常: ${e.message}", "ERROR", "SYNC", "ERROR")
@@ -3840,7 +4069,7 @@ class MainActivity : AppCompatActivity() {
      * 此时按"整只文件大小"计入已完成字节，否则进度条会卡在最后几个文件上下不来。
      * 失败的（FAILED）同样计入已完成：进度条是"跑到哪儿了"，不是"成没成"，成败由返回值交代。
      */
-    private fun runDownloadPlan(tasks: List<SyncTask>): PlanResult {
+    private fun runDownloadPlan(tasks: List<SyncTask>, isCurrent: () -> Boolean = { true }): PlanResult {
         if (tasks.isEmpty()) return PlanResult(0, 0)
 
         val known = tasks.map { it.size }.filter { it > 0L }.sorted()
@@ -3855,13 +4084,14 @@ class MainActivity : AppCompatActivity() {
         var written = 0
         var failed = 0
         for (idx in tasks.indices) {
+            if (!isCurrent()) return PlanResult(written, failed + tasks.size - idx)
             val t = tasks[idx]
             val w = weights[idx]
             logToFile("准备下载: ${t.folderId}/${t.filename} (${w / 1024}KB)")
             val progressCb: (Long) -> Unit = { downloadedBytes ->
                 updateSyncProgress(done + downloadedBytes, total, tasks.size, idx, t.filename)
             }
-            when (downloadWithETag(t.url, t.destFile, t.size, progressCb)) {
+            when (downloadWithETag(t.url, t.destFile, t.size, t.md5, progressCb) { isCurrent() }) {
                 DownloadResult.WRITTEN -> written++
                 DownloadResult.FAILED -> failed++
                 DownloadResult.UNCHANGED -> { /* 本地已是最新，两个计数都不加 */ }
@@ -3938,20 +4168,23 @@ class MainActivity : AppCompatActivity() {
      * 对账单幕 30 个文件夹：映射有素材 → 比对出待下载任务、删除多余；未映射或空 → 清空本地目录
      * @return 本幕所有文件夹凑出的下载计划（不在此处下载，交给 runDownloadPlan 统一跑进度）
      */
-    private fun syncSceneFolders(scenePrefix: String, folderMappings: org.json.JSONObject, allMaterials: MutableMap<String, org.json.JSONArray>): List<SyncTask> {
-        val tasks = ArrayList<SyncTask>()
+    private fun syncSceneFolders(scenePrefix: String, folderMappings: org.json.JSONObject, allMaterials: MutableMap<String, org.json.JSONArray>): SyncPlan {
+        val plan = SyncPlan()
         for (i in 1..30) {
             val folderNum = String.format("%02d", i)
             val prefixedKey = scenePrefix + folderNum  // "A01", "B02"
             // 键格式兼容：统一带前缀（"A01"）；纯编号（"01"）为旧数据兜底
             val materialIds = folderMappings.optJSONArray(prefixedKey) ?: folderMappings.optJSONArray(folderNum)
             if (materialIds != null && materialIds.length() > 0) {
-                tasks.addAll(syncFolderWithIds(prefixedKey, materialIds, allMaterials[prefixedKey]))
+                val one = syncFolderWithIds(prefixedKey, materialIds, allMaterials[prefixedKey])
+                plan.tasks.addAll(one.tasks)
+                plan.obsolete.addAll(one.obsolete)
+                plan.failed += one.failed
             } else {
-                deleteFolderFiles(prefixedKey)
+                plan.obsolete.addAll(videoFilesOf(prefixedKey))
             }
         }
-        return tasks
+        return plan
     }
 
     /**
@@ -3970,8 +4203,9 @@ class MainActivity : AppCompatActivity() {
      *      本地保持旧文件、下一轮同步再重复报不一致。云端就地替换素材字节时必须让 ETag 一起变。
      *   云端 md5 为空（老记录、图片素材、回填前的预设引用）时平时只靠 ETag 去重；ETag 也没了才退到第 2 条的字节数判定。
      */
-    private fun syncFolderWithIds(folderId: String, materialIds: org.json.JSONArray, cloudList: org.json.JSONArray?): List<SyncTask> {
+    private fun syncFolderWithIds(folderId: String, materialIds: org.json.JSONArray, cloudList: org.json.JSONArray?): SyncPlan {
         val tasks = ArrayList<SyncTask>()
+        val plan = SyncPlan(tasks = tasks)
         try {
             if (cloudList == null) {
                 // 映射说这个文件夹有 N 个素材，清单里却连键都没有 —— 两份视图对不上，
@@ -3980,14 +4214,14 @@ class MainActivity : AppCompatActivity() {
                 // 现在跳过这个文件夹：不下也不删，等下一轮对账（rev 没记账，一定会再来）。
                 logToFile("清单缺少 $folderId 的条目（映射有 ${materialIds.length()} 个），本轮跳过该文件夹",
                     "WARN", "SYNC", "SKIP")
-                return tasks
+                return SyncPlan(failed = 1)
             }
             if (cloudList.length() == 0) {
                 // 键在、数组为空 = 云端按这些 id 查过素材表，一只都不存在（多半是素材被删了而映射还留着）。
                 // 这是明确指令，本地该文件夹就该清空。
                 Log.d(TAG, "文件夹 " + folderId + " 无云端素材")
-                deleteFolderFiles(folderId)
-                return tasks
+                plan.obsolete.addAll(videoFilesOf(folderId))
+                return plan
             }
 
             val idsSet = mutableSetOf<String>()
@@ -3999,7 +4233,8 @@ class MainActivity : AppCompatActivity() {
             val localFolder = materialDirOf(folderId)
             if (localFolder == null) {
                 logToFile("清单里 $folderId 的目录名非法，本轮跳过该文件夹", "WARN", "SYNC", "SKIP")
-                return tasks
+                plan.failed = 1
+                return plan
             }
             if (!localFolder.exists()) localFolder.mkdirs()
 
@@ -4021,6 +4256,7 @@ class MainActivity : AppCompatActivity() {
                     if (localFile == null) {
                         Log.w(TAG, "跳过非法素材文件名: $filename")
                         logToFile("清单里文件名非法，跳过: folder=$folderId file=$filename", "WARN", "SYNC", "SKIP")
+                        plan.failed++
                         continue
                     }
                     shouldExist.add(localFile.name)
@@ -4052,19 +4288,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     Log.d(TAG, "计划下载: " + filename)
-                    tasks.add(SyncTask(folderId, localFile, downloadUrl, filename, cloudSize))
+                    tasks.add(SyncTask(folderId, localFile, downloadUrl, filename, cloudSize, md5))
                 }
             }
 
             for (file in localFiles) {
-                if (!shouldExist.contains(file.name)) {
-                    Log.d(TAG, "删除不在清单中的文件: " + file.name)
-                    logToFile("删除: " + file.name)
-                    // 与 deleteMaterialFile/deleteFolderFiles 同一套约定：删本地文件必须一起清缓存，
-                    // 否则该素材日后重新加回房间时，downloadWithETag 会拿旧 ETag 换到 304 而永远不重下。
-                    clearMaterialCache(file)
-                    file.delete()
-                }
+                if (!shouldExist.contains(file.name)) plan.obsolete.add(file)
             }
             Log.d(TAG, "文件夹 " + folderId + " 对账完成: " + tasks.size + " 个待下载")
             if (sizeSkipped > 0) {
@@ -4074,8 +4303,9 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "syncFolderWithIds " + folderId + " 失败: " + e.message)
             logToFile("同步文件夹" + folderId + " 失败: " + e.message)
+            plan.failed++
         }
-        return tasks
+        return plan
     }
 
     /**
@@ -4153,6 +4383,11 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "deleteMaterialFile 失败: " + e.message)
         }
+    }
+
+    private fun videoFilesOf(folderId: String): List<File> {
+        val dir = materialDirOf(folderId) ?: return emptyList()
+        return dir.listFiles()?.filter { it.extension.lowercase() in VIDEO_EXTS } ?: emptyList()
     }
 
     /**
@@ -4279,10 +4514,21 @@ class MainActivity : AppCompatActivity() {
     /** 真销毁时才走：释放全部窗口 + 单播放器，停状态上报定时器，断开 MQTT，关闭下载线程池 */
     override fun onDestroy() {
         super.onDestroy()
+        closeMqttCommandGate(clearPending = true)
+        sceneGeneration++
+        cancelRoomSync()
         // 交还"进程内唯一实例"的资格；被新实例顶掉的那一个在这里销毁时，槽位已经归新的，别误清
         if (liveInstance === this) liveInstance = null
         // 撤销挂起的续装轮询（retryPendingInstall），Activity 没了再复查只会崩
         installRetryHandler.removeCallbacksAndMessages(null)
+        pendingInstallApk?.let {
+            val onFinished = pendingInstallResult
+            pendingInstallApk = null
+            pendingInstallResult = null
+            try { onFinished?.invoke(false) } catch (e: Exception) {
+                Log.w(TAG, "OTA销毁回执失败: ${e.message}")
+            }
+        }
         // 485 墙板串口链路随 Activity 收摊（开关真值在 prefs，重启自恢复）
         // 学习窗只撤定时器、不调 stopWallPanelLearn()：进程都要没了，再补一次"已关"快照是纯噪声
         learnReportRunnable?.let { mqttHandler.removeCallbacks(it) }
@@ -4326,6 +4572,9 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {}
         downloadExecutor.shutdown()
         shotExecutor.shutdownNow()
+        // HttpURLConnection 的阻塞 IO 不保证响应 interrupt，销毁时显式断开在途上传。
+        try { activeShotConnection?.disconnect() } catch (e: Exception) {}
+        activeShotConnection = null
         // 排程线程不归主线程管，不收就会在 Activity 退场后继续 connect 一次
         reconnectScheduler.shutdownNow()
     }
@@ -4392,8 +4641,10 @@ class MainActivity : AppCompatActivity() {
      * @param destFile     落盘目标；日志用它的文件名，缓存键用它算相对路径（见 materialCacheKey）——
      *                     以前缓存键是调用方传进来的裸文件名，跨目录同名会互刷缓存，故不再收这个参数
      * @param expectedSize 云端下发的完整字节数，用来判定这次到底算不算落地；0 = 未知（老服务端/取不到）
+     * @param expectedMd5 云端摘要；非空时本地复用与 304 也必须相符
      * @param onProgress   本次写入的字节数回调，每 ≥256KB 一次；null = 不回报
-     * @return DownloadResult：WRITTEN 真写完 / UNCHANGED 304 原样保留 / FAILED 没拿到（见枚举注释）
+     * @param isCurrent    房间代际仍有效才允许替换目标文件
+     * @return DownloadResult：WRITTEN 真写完 / UNCHANGED 304 且本地校验通过 / FAILED 没拿到（见枚举注释）
      *
      * 一次调用只发 1 个条件 GET：304 就原样保留本地文件返回 UNCHANGED，2xx 才落盘。历史版本在这里叠了
      * 最多 3 个 HEAD + 1 个 GET，而每个 HEAD 的判定（带 If-None-Match，304 则跳过）都与最后那个条件
@@ -4406,15 +4657,19 @@ class MainActivity : AppCompatActivity() {
      *   - 不做 Range 断点续传：同名素材在云端是"就地替换"的（faststart 重封装就是同名改字节），
      *     续传会把新字节拼在旧前缀后面变成坏文件。宁可下一轮从 0 重下。
      *
-     * 注意：md5 不一致但 ETag 没变时，这里会返回 UNCHANGED 而不下载 —— 语义见 syncFolderWithIds 的判定顺序。
+     * 304 只在本地字节数/摘要也吻合时原样保留；旧坏文件会清掉条件缓存后强制重下，不会被 ETag 永久固化。
      */
     private fun downloadWithETag(
         urlStr: String,
         destFile: File,
         expectedSize: Long = 0L,
-        onProgress: ((Long) -> Unit)? = null
+        expectedMd5: String = "",
+        onProgress: ((Long) -> Unit)? = null,
+        isCurrent: () -> Boolean = { true },
+        conditional: Boolean = true
     ): DownloadResult {
         val filename = destFile.name
+        val tempFile = File(destFile.parentFile, destFile.name + ".part-" + java.util.UUID.randomUUID())
         val cachedEtag = readHttpCache(PREF_ETAG_PREFIX, destFile)
         val cachedLm = readHttpCache(PREF_LM_PREFIX, destFile)
         // 本地文件不在/为空 ⇒ 缓存的 ETag 一律不作数（带了会被 nginx 判成 304，旧文件永远下不回来）
@@ -4426,18 +4681,34 @@ class MainActivity : AppCompatActivity() {
             val conn = url.openConnection() as java.net.HttpURLConnection
             conn.connectTimeout = 30000
             conn.readTimeout = 30000
-            if (!force) {
+            if (conditional && !force) {
                 if (cachedEtag != null) conn.setRequestProperty("If-None-Match", cachedEtag)
                 if (cachedLm != null) conn.setRequestProperty("If-Modified-Since", cachedLm)
             }
 
             val realCode = conn.responseCode
             if (realCode == 304) {
+                val sizeOk = expectedSize <= 0L || destFile.length() == expectedSize
+                val md5Ok = expectedMd5.isEmpty() ||
+                    calculateMd5(destFile).equals(expectedMd5, ignoreCase = true)
+                conn.disconnect()
+                tempFile.delete()
+                if (conditional && (!sizeOk || !md5Ok)) {
+                    logToFile("本地文件未通过 size/MD5 校验，清除条件缓存后强制重下: $filename",
+                        "WARN", "SYNC", "DOWNLOAD")
+                    val key = materialCacheKey(destFile)
+                    prefs.edit().remove(PREF_ETAG_PREFIX + key).remove(PREF_LM_PREFIX + key).apply()
+                    return downloadWithETag(urlStr, destFile, expectedSize, expectedMd5, onProgress, isCurrent, false)
+                }
+                if (!sizeOk || !md5Ok) {
+                    logToFile("服务端忽略无条件请求返回 304，且本地文件校验失败: $filename",
+                        "ERROR", "SYNC", "DOWNLOAD")
+                    return DownloadResult.FAILED
+                }
                 Log.d(TAG, "文件未变化跳过: $filename")
                 // 上报一条：否则现场只看得到"准备下载"却没有"下载完成"，无法区分是被跳过还是下坏了
                 // 这里报相对路径而不是裸文件名：同名素材在不同目录时，只看文件名分不出是哪一目录被跳过
                 logToFile("跳过下载(ETag未变): ${materialCacheKey(destFile)}", "INFO", "SYNC", "SKIP")
-                conn.disconnect()
                 return DownloadResult.UNCHANGED
             }
             // 非 2xx（404 素材被删、502 nginx 后端抖动…）明确判失败：以前靠 inputStream 抛异常兜住，
@@ -4453,7 +4724,7 @@ class MainActivity : AppCompatActivity() {
 
             var written = 0L
             conn.inputStream.use { input ->
-                FileOutputStream(destFile).use { output ->
+                FileOutputStream(tempFile).use { output ->
                     val buffer = ByteArray(65536)
                     var bytesRead: Int
                     var lastReport = 0L
@@ -4473,12 +4744,25 @@ class MainActivity : AppCompatActivity() {
             }
             conn.disconnect()
 
-            if (expectedSize > 0L && destFile.length() != expectedSize) {
-                // 不存 ETag，并且按失败上报：一只半截/尺寸对不上的文件不能算"配置已落地"。
-                // 只告警不判失败的时代，它会连着 rev 一起被记成成功——服务端据此认为设备已追平，
-                // 对账不再补发，现场就是一块永远修不好的坏素材。
-                logToFile("下载字节数与云端 size 不符: $filename 实到${destFile.length()} 期望$expectedSize",
+            if (expectedSize > 0L && tempFile.length() != expectedSize) {
+                logToFile("下载字节数与云端 size 不符: $filename 实到${tempFile.length()} 期望$expectedSize",
                     "WARN", "SYNC", "DOWNLOAD")
+                tempFile.delete()
+                return DownloadResult.FAILED
+            }
+            val actualMd5 = if (expectedMd5.isNotEmpty()) calculateMd5(tempFile) else ""
+            if (expectedMd5.isNotEmpty() && !actualMd5.equals(expectedMd5, ignoreCase = true)) {
+                logToFile("下载 MD5 与云端不符: $filename", "WARN", "SYNC", "DOWNLOAD")
+                tempFile.delete()
+                return DownloadResult.FAILED
+            }
+            if (!isCurrent()) {
+                tempFile.delete()
+                return DownloadResult.FAILED
+            }
+            if (!tempFile.renameTo(destFile)) {
+                Log.e(TAG, "下载落盘重命名失败: $filename")
+                tempFile.delete()
                 return DownloadResult.FAILED
             }
             // 写完了、字节数也对得上，才认这个 ETag/Last-Modified（见上面"两条规矩"）
@@ -4495,6 +4779,7 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             Log.e(TAG, "下载失败 [${filename}]: ${e.message}")
             logToFile("下载失败 [$filename]: ${e.message}", "ERROR", "SYNC", "DOWNLOAD")
+            tempFile.delete()
             DownloadResult.FAILED
         }
     }
@@ -4590,20 +4875,28 @@ class MainActivity : AppCompatActivity() {
     //   1) 设备自查：checkForUpdate()，启动/每次连上 MQTT/重连时各调度一次，拉 /api/version/latest
     //   2) 云端推送：handleCommand 的 action:'update'，命令体自带完整 url + version + version_code + md5
     // downloadAndInstall 的门禁顺序：
-    //   isTrustedApkUrl（IP 精确匹配）→ 下载 → 体积 >1MB → md5（云端给了才校）→ 签名证书指纹 → 安装
-    // 安装分两条：探到 root（su 能变 uid 0）就 silentInstall 静默装完自启，无人值守；
-    // 没有 root 才弹不可取消的确认框 → installApk → FileProvider 系统安装器，
-    // 缺"安装未知应用"权限时先跳授权页，回来由 onResume 续装。
-    // 2026-11-16 CX3588 台架（userdebug + SELinux Permissive + 镜像带 su）实测：这条静默链原样跑通——
-    // root 把包从应用私有 cacheDir 抄到 /data/local/tmp → pm install -r → 同一条 shell 里 am start，
-    // 全程不出安装器界面，且 -r 保住 prefs 与素材缓存（重启后仍绑原房、不触发全量重下）。
-    // pm install -r 会拒装低 versionCode（INSTALL_FAILED_VERSION_DOWNGRADE），所以这条路只认向上的版本，
-    // 与 checkForUpdate 的"远端 > 本机"判定天然一致；链用 && 串，装不上时不会误自启。
-    // 另有一条推不掉的次序：**执行探测的是"当前已装的那一版"**，所以改探测口径的包自己证明不了自己，
-    // 要等下一版才见效（318/319 两次都因此仍弹了确认框，且 update 分支硬闸 serverCode > 本机，同版本重推也会被拒）。
-    // #320 由已装好的 #319 装上，应用自身的静默分支首次全程无人工：日志依次是
-    // 「OTA: 检测到 root，静默安装可用」→「走静默安装（版本 320）」→「静默安装 xvj-update-320.apk」，
-    // 约 5s 后自启回 MainActivity（topResumedActivity 仍是本应用，没有安装器界面），/data/local/tmp 由链尾清空、素材零重下。
+    //   可信 URL → 固定 .part 文件下载 → 体积/MD5/包名/签名/versionCode → 原子替换 cacheDir 内目标
+    // 复用目标包也重新过同一套校验；安装阶段与自启分开，root 安装失败不回退成成功或误自启。
+    // 没有 root 时弹确认框走系统安装器，缺"安装未知应用"权限时由 onResume 续装。
+
+    /** 版本号只用于显示和流程锁，不能进入文件名或 shell。 */
+    private fun safeOtaVersion(version: String): String {
+        return version.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64).ifEmpty { "未知版本" }
+    }
+
+    /** shell 参数统一单引号转义，路径含单引号时拆成相邻字符串。 */
+    private fun shellQuote(value: String): String {
+        return "'" + value.replace("'", "'\\''") + "'"
+    }
+
+    private fun currentVersionCode(): Int {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt() else info.versionCode
+        } catch (e: Exception) {
+            VERSION_CODE
+        }
+    }
 
     /**
      * 校验 APK 下载地址是否来自可信服务器。
@@ -4622,15 +4915,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 回传类地址的可信判定：主机沿用 isTrustedApkUrl 的 IP 精确匹配，再钉住"就是截图回传口"这条路径。
-     * 为什么要多钉这一层：upload_url 是 MQTT 载荷里的字符串，拿到就直接往它 POST 二进制加令牌；
-     * 只判主机的话，同一台主机上的任意路径（带 query 的、会跳走的）也照收不误。
+     * 回传类地址的可信判定：硬编码公网 IP + HTTP/HTTPS 对应默认端口 + 本机截图回传口的精确原始路径。
+     * 现网 APK_DOWNLOAD_BASE 仍是 HTTP，必须兼容 80；HTTPS 仅允许 443，不放开任意端口。
+     * upload_url 来自 MQTT，不能把同一可信主机上的其他路径、query、userinfo、fragment 也当成上传目标；
+     * 路径不做 URI 解码，编码斜杠/编码点号都无法绕过本机 deviceId 的精确匹配。
      */
     private fun isTrustedServerUrl(url: String): Boolean {
-        if (!isTrustedApkUrl(url)) return false
         return try {
-            val path = java.net.URI(url).path ?: return false
-            path.startsWith("/api/device/") && path.endsWith("/screenshot") && !path.contains("..")
+            val uri = java.net.URI(url)
+            val id = deviceId
+            val authority = uri.rawAuthority
+            val schemeOk = when (uri.scheme?.lowercase()) {
+                "http" -> (authority == "47.102.106.237" || authority == "47.102.106.237:80") &&
+                    (uri.port == -1 || uri.port == 80)
+                "https" -> (authority == "47.102.106.237" || authority == "47.102.106.237:443") &&
+                    (uri.port == -1 || uri.port == 443)
+                else -> false
+            }
+            schemeOk &&
+                uri.host == "47.102.106.237" &&
+                uri.rawUserInfo == null && uri.rawFragment == null && uri.rawQuery == null &&
+                SHOT_DEVICE_ID_RE.matches(id) &&
+                uri.rawPath == "/api/device/$id/screenshot"
         } catch (e: Exception) {
             false
         }
@@ -4658,48 +4964,76 @@ class MainActivity : AppCompatActivity() {
 
 
     /**
-     * 校验下载到的 APK 是否由预期证书签名：用 getPackageArchiveInfo(GET_SIGNATURES) 取第一张签名证书 DER，算 SHA-256 指纹，
-     * 与文件顶部的 EXPECTED_CERT_FINGERPRINT 比对（那是 CI 固定 keystore 的证书指纹，见 @tag: sha256）。
-     * 注意这是"签名证书指纹"，不是素材文件的 md5，两者别混。
+     * 用 getPackageArchiveInfo(GET_SIGNATURES) 同时核对包名和预期证书，证书按 DER 的 SHA-256 比对。
      */
     private fun verifyApkSignature(apkFile: File): Boolean {
         return try {
-            val pm = packageManager
-            // 获取APK信息（包含签名）
-            val info = pm.getPackageArchiveInfo(apkFile.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES)
-                ?: return false
-            
-            val signatures = info.signatures
-                ?: return false
-            
-            if (signatures.isEmpty()) {
-                Log.w(TAG, "APK没有签名")
+            if (!EXPECTED_CERT_FINGERPRINT.matches(Regex("^[0-9a-fA-F]{64}$"))) {
+                Log.e(TAG, "APK签名验证未配置或指纹格式无效")
                 return false
             }
-            
-            // 计算签名证书的SHA-256指纹
-            val cert = signatures[0].toByteArray()
-            val md = java.security.MessageDigest.getInstance("SHA-256")
-            val digest = md.digest(cert)
-            val fingerprint = digest.joinToString("") { "%02x".format(it) }
-            
-            // 测试后门：指纹仍是占位串时直接放行，方便本地未签名/换签名调试。
-            // 顶部常量已是真实指纹，该条件现在恒不成立（要临时跳过校验就把常量改回占位串）。
-            if (EXPECTED_CERT_FINGERPRINT == "YOUR_CERT_FINGERPRINT_HERE") {
-                Log.w(TAG, "APK签名验证未配置，跳过（请在 MainActivity.kt 中配置 EXPECTED_CERT_FINGERPRINT）")
-                return true
+            val info = packageManager.getPackageArchiveInfo(
+                apkFile.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES
+            ) ?: return false
+            if (info.packageName != packageName) {
+                Log.e(TAG, "APK包名校验失败: ${info.packageName}")
+                return false
             }
-            Log.d(TAG, "APK签名证书指纹: $fingerprint")
-            if (fingerprint == EXPECTED_CERT_FINGERPRINT) {
-                Log.d(TAG, "APK签名校验通过")
-                return true
-            } else {
+            val signature = info.signatures?.firstOrNull() ?: return false
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+            val fingerprint = digest.joinToString("") { "%02x".format(it) }
+            if (!fingerprint.equals(EXPECTED_CERT_FINGERPRINT, ignoreCase = true)) {
                 Log.e(TAG, "APK签名校验失败: 指纹不匹配")
                 return false
             }
+            Log.d(TAG, "APK签名证书指纹: $fingerprint")
+            true
         } catch (e: Exception) {
             Log.e(TAG, "APK签名验证异常: ${e.message}")
+            false
+        }
+    }
+
+    /** 下载和复用包共用同一套门禁，实际 versionCode 必须与云端一致且高于当前版本。 */
+    private fun verifyOtaApk(apkFile: File, expectedMd5: String?, expectedCode: Int): Boolean {
+        if (!apkFile.isFile || apkFile.length() <= 1_000_000) {
+            logToFile("OTA: APK不存在或体积异常")
             return false
+        }
+        val normalizedMd5 = expectedMd5?.trim()?.lowercase()
+        if (!expectedMd5.isNullOrEmpty() && normalizedMd5?.matches(Regex("^[0-9a-f]{32}$")) != true) {
+            logToFile("OTA: 云端MD5格式无效")
+            return false
+        }
+        if (!normalizedMd5.isNullOrEmpty()) {
+            val digest = java.security.MessageDigest.getInstance("MD5")
+            apkFile.inputStream().use { input ->
+                val buffer = ByteArray(8192)
+                var count: Int
+                while (input.read(buffer).also { count = it } != -1) digest.update(buffer, 0, count)
+            }
+            val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actualHash != normalizedMd5) {
+                logToFile("OTA: APK MD5校验失败")
+                return false
+            }
+        }
+        if (!verifyApkSignature(apkFile)) return false
+        return try {
+            val info = packageManager.getPackageArchiveInfo(
+                apkFile.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES
+            ) ?: return false
+            val actualCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt() else info.versionCode
+            val currentCode = currentVersionCode()
+            if (info.packageName != packageName || actualCode != expectedCode || actualCode <= currentCode) {
+                logToFile("OTA: APK版本校验失败: 包名=${info.packageName}, 实际=$actualCode, 预期=$expectedCode, 当前=$currentCode")
+                false
+            } else {
+                true
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "APK版本验证异常: ${e.message}")
+            false
         }
     }
 
@@ -4735,7 +5069,7 @@ class MainActivity : AppCompatActivity() {
                                 val apkUrl = APK_URL.trimEnd('/') + "/" + filepath.trimStart('/')
                                 val md5 = json.optString("md5", null)
                                 logToFile("发现新版本: $serverVersion, MD5: $md5, 正在下载...")
-                                downloadAndInstall(apkUrl, serverVersion, md5)
+                                downloadAndInstall(apkUrl, serverVersion, md5, serverCode)
                             }
                         }
                     } catch (e: Exception) {
@@ -4749,159 +5083,122 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 下载并安装 APK（有 root 就静默装，没有才经用户确认）。apkUrl 必须是完整地址，不是相对路径。
-     * 顺序：isTrustedApkUrl → 下到 cacheDir/xvj-update-<version>.apk（已下好则直接复用不重下）→
-     *       体积 <1MB 视为下载失败 → 有 expectedMd5 才比对（不等则删包退出）→
-     *       verifyApkSignature 比对证书指纹 → silentInstall，装不上才弹不可取消的确认框 → installApk。
-     * md5 为空时（老云端命令没带）就少一道校验，只剩签名指纹兜底。
-     * Toast/对话框都 post 到 mqttHandler（主线程），下载本身在新起的 Thread 里。
-     * otaBusyVersion：同一条流程只允许一个（启动/连接/重连/推送可能并发触发同一版本）。
+     * 下载并安装 APK。版本号只用于显示；固定缓存名避免不可信版本进入路径或 shell。
+     * 新包先写 .part，复用包也重新校验，全部通过后才原子替换目标文件。
      */
-    private fun downloadAndInstall(apkUrl: String, version: String, expectedMd5: String? = null) {
-        // 安全校验：验证URL来源（精确匹配IP，防止绕过）
+    private fun downloadAndInstall(
+        apkUrl: String, version: String, expectedMd5: String? = null, expectedCode: Int = 0,
+        onFinished: (Boolean) -> Unit = {},
+    ): Boolean {
+        val displayVersion = safeOtaVersion(version)
         if (!isTrustedApkUrl(apkUrl)) {
-            logToFile("APK下载被拒绝：URL来源不明: $apkUrl")
+            logToFile("APK下载被拒绝：URL来源不明")
             mqttHandler.post {
                 android.widget.Toast.makeText(this, "更新来源不明，已拒绝", android.widget.Toast.LENGTH_LONG).show()
             }
-            return
+            return false
         }
-
-        val busy = otaBusyVersion
+        if (expectedCode <= currentVersionCode()) {
+            logToFile("OTA: 拒绝非升级包 (预期=$expectedCode, 当前=${currentVersionCode()})")
+            return false
+        }
+        val busy = otaBusyVersion.get()
         if (busy != null) {
-            logToFile("OTA: 已有更新流程在处理(版本 $busy)，忽略本次对 $version 的触发")
-            return
+            logToFile("OTA: 已有更新流程在处理(版本 $busy)，忽略本次对 $displayVersion 的触发")
+            return false
         }
-        otaBusyVersion = version
+        if (!otaBusyVersion.compareAndSet(null, displayVersion)) return false
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun finish(ok: Boolean) {
+            if (!finished.compareAndSet(false, true)) return
+            otaBusyVersion.compareAndSet(displayVersion, null)
+            onFinished(ok)
+        }
 
-        // 异步下载APK
         Thread {
+            val cacheRoot = cacheDir.canonicalFile
+            val apkFile = File(cacheRoot, "xvj-update.apk")
+            val partFile = File(cacheRoot, "xvj-update.apk.part")
             try {
-                val apkFile = File(cacheDir, "xvj-update-$version.apk")
-                // 复用上次已下好的包：MIUI 授权页秒退会让整次 14MB 下载白跑（见 retryPendingInstall），
-                // 二次触发时不必重下。破损/伪造的包由下游体积+md5+签名三道闸拦下并删包，下次自然重下。
-                if (apkFile.exists() && apkFile.length() > 1_000_000) {
-                    logToFile("OTA: 复用已下载的 ${apkFile.name} (${apkFile.length()} bytes)，跳过下载")
+                if (apkFile.canonicalFile.parentFile != cacheRoot || partFile.canonicalFile.parentFile != cacheRoot) {
+                    throw java.io.IOException("OTA缓存路径异常")
+                }
+                if (apkFile.exists() && verifyOtaApk(apkFile, expectedMd5, expectedCode)) {
+                    logToFile("OTA: 复用已下载的 ${apkFile.name} (${apkFile.length()} bytes)")
                 } else {
+                    if (apkFile.exists() && !apkFile.delete()) throw java.io.IOException("无法清理旧OTA包")
+                    if (partFile.exists() && !partFile.delete()) throw java.io.IOException("无法清理OTA临时文件")
                     logToFile("开始下载APK: $apkUrl")
                     mqttHandler.post {
                         try {
-                            android.widget.Toast.makeText(this, "正在下载更新: $version", android.widget.Toast.LENGTH_SHORT).show()
+                            android.widget.Toast.makeText(this, "正在下载更新: $displayVersion", android.widget.Toast.LENGTH_SHORT).show()
                         } catch(e: Exception) {}
                     }
-
-                    val url = java.net.URL(apkUrl)
-                    val connection = url.openConnection()
+                    val connection = java.net.URL(apkUrl).openConnection()
                     connection.connectTimeout = 30000
                     connection.readTimeout = 30000
-
-                    // 如果已存在（哪怕是半截文件），先删除避免残留
-                    if (apkFile.exists()) {
-                        apkFile.delete()
-                    }
-
                     connection.getInputStream().use { input ->
-                        java.io.FileOutputStream(apkFile).use { output ->
+                        java.io.FileOutputStream(partFile).use { output ->
                             val buffer = ByteArray(8192)
                             var bytesRead: Int
                             while (input.read(buffer).also { bytesRead = it } != -1) {
                                 output.write(buffer, 0, bytesRead)
                             }
+                            output.fd.sync()
                         }
                     }
-                }
-
-                logToFile("APK就绪: ${apkFile.absolutePath}, 大小: ${apkFile.length()} bytes")
-
-                // 验证APK文件有效性（真实APK通常>1MB）
-                if (apkFile.length() < 1_000_000) {
-                    logToFile("APK文件过小，可能下载失败")
-                    otaBusyVersion = null
-                    mqttHandler.post {
-                        android.widget.Toast.makeText(this, "更新下载失败：文件异常", android.widget.Toast.LENGTH_LONG).show()
-                    }
-                    return@Thread
-                }
-
-                // MD5校验
-                val finalApkFile = apkFile  // 捕获最终变量供lambda使用
-                if (!expectedMd5.isNullOrEmpty()) {
-                    val actualHash = apkFile.inputStream().use { input ->
-                        val digest = java.security.MessageDigest.getInstance("MD5")
-                        val buffer = ByteArray(8192)
-                        var bytesRead: Int
-                        while (input.read(buffer).also { bytesRead = it } != -1) {
-                            digest.update(buffer, 0, bytesRead)
-                        }
-                        digest.digest().joinToString("") { "%02x".format(it) }
-                    }
-                    if (actualHash != expectedMd5) {
-                        logToFile("APK MD5校验失败！期望: $expectedMd5, 实际: $actualHash")
-                        otaBusyVersion = null
+                    if (!verifyOtaApk(partFile, expectedMd5, expectedCode)) {
                         mqttHandler.post {
                             android.widget.Toast.makeText(this, "更新校验失败，请重新尝试", android.widget.Toast.LENGTH_LONG).show()
                         }
-                        apkFile.delete()
+                        finish(false)
                         return@Thread
                     }
-                    logToFile("APK MD5校验通过: $actualHash")
+                    // 同目录 POSIX rename 原子替换，校验失败时不会污染可安装目标。
+                    android.system.Os.rename(partFile.absolutePath, apkFile.absolutePath)
+                    logToFile("APK就绪: ${apkFile.absolutePath}, 大小: ${apkFile.length()} bytes")
                 }
 
-                // 验证APK签名（安全防护）
-                if (!verifyApkSignature(apkFile)) {
-                    logToFile("APK签名验证失败！")
-                    otaBusyVersion = null
-                    mqttHandler.post {
-                        android.widget.Toast.makeText(this, "更新验证失败：APK签名无效", android.widget.Toast.LENGTH_LONG).show()
-                    }
-                    apkFile.delete()
-                    return@Thread
-                }
-                logToFile("APK签名验证通过")
-
-                // 有 root 的机器（台架/长期测试盒子）直接进静默安装，不占用大屏等人点"确定"；
-                // 探不到 root 才落到下面这条人工路径，行为与改动前一致。
-                // otaBusyVersion 在这里**不解锁**：静默那条跑起来后本进程多半就被系统回收了，
-                // 留着锁可以让安装窗口期内的重连/再推送不再起第二条并发下载。
+                val installFile = apkFile
+                // 静默分支保留流程锁，避免安装窗口内重连或再推送并发覆盖缓存包。
                 if (silentInstallReady()) {
-                    logToFile("OTA: 走静默安装（版本 $version）")
-                    installApk(finalApkFile)
+                    logToFile("OTA: 走静默安装（版本 $displayVersion）")
+                    installApk(installFile, ::finish)
                     return@Thread
                 }
-
-                // 使用对话框让用户确认安装
-                val installFile = finalApkFile  // 传递文件引用到Dialog
                 mqttHandler.post {
                     try {
+                        var accepted = false
                         android.app.AlertDialog.Builder(this)
                             .setTitle("更新已下载")
-                            .setMessage("版本: $version\n点击确定开始安装")
+                            .setMessage("版本: $displayVersion\n点击确定开始安装")
                             .setPositiveButton("确定") { _, _ ->
-                                installApk(installFile)
+                                accepted = true
+                                installApk(installFile, ::finish)
                             }
-                            .setNegativeButton("取消", null)
+                            .setNegativeButton("取消") { _, _ -> finish(false) }
                             .setCancelable(false)
-                            // 确定/取消都会走到这里：解锁后，下一次触发（重连或云端再推）才能重试
-                            .setOnDismissListener { otaBusyVersion = null }
+                            .setOnDismissListener { if (!accepted) finish(false) }
                             .show()
                     } catch(e: Exception) {
                         Log.e(TAG, "Show install dialog error: ${e.message}")
-                        otaBusyVersion = null
-                        // 回退到Toast
                         android.widget.Toast.makeText(this, "更新已下载，请手动安装", android.widget.Toast.LENGTH_LONG).show()
+                        finish(false)
                     }
                 }
-
             } catch (e: Exception) {
                 logToFile("下载APK失败: ${e.message}")
-                otaBusyVersion = null
                 mqttHandler.post {
                     try {
-                        android.widget.Toast.makeText(this, "更新下载失败: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                        android.widget.Toast.makeText(this, "更新下载失败", android.widget.Toast.LENGTH_LONG).show()
                     } catch(e: Exception) {}
                 }
+                finish(false)
+            } finally {
+                partFile.delete()
             }
         }.start()
+        return true
     }
 
     /**
@@ -4911,24 +5208,30 @@ class MainActivity : AppCompatActivity() {
      * pm install 会一直阻塞到系统装完，而本函数的调用点常在主线程（对话框按钮、onResume 续装），
      * 所以静默那条必须自己起线程；失败再 post 回主线程走人工那条。
      */
-    private fun installApk(file: File) {
+    private fun installApk(file: File, onFinished: (Boolean) -> Unit = {}) {
         if (!silentInstallReady()) {
-            installViaSystemInstaller(file)
+            installViaSystemInstaller(file, onFinished)
             return
         }
         Thread {
-            if (!silentInstall(file)) mqttHandler.post { installViaSystemInstaller(file) }
+            val ok = try { silentInstall(file) } catch (e: Exception) {
+                logToFile("OTA: 静默安装异常: ${e.message}", "WARN")
+                false
+            }
+            if (ok) onFinished(true)
+            else mqttHandler.post { installViaSystemInstaller(file, onFinished) }
         }.start()
     }
 
     /**
      * 人工安装：先过"安装未知应用"权限闸门，无权限时跳系统授权页，授权回来自动续装（onResume）。
      */
-    private fun installViaSystemInstaller(file: File) {
+    private fun installViaSystemInstaller(file: File, onFinished: (Boolean) -> Unit = {}) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !packageManager.canRequestPackageInstalls()) {
             logToFile("缺少安装未知应用权限，跳转授权页")
             pendingInstallApk = file
+            pendingInstallResult = onFinished
             try {
                 val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                     data = android.net.Uri.parse("package:$packageName")
@@ -4943,10 +5246,12 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 logToFile("跳转安装授权页失败: ${e.message}")
                 pendingInstallApk = null
+                pendingInstallResult = null
+                onFinished(false)
             }
             return
         }
-        performInstall(file)
+        performInstall(file, onFinished)
     }
 
     /**
@@ -4957,25 +5262,31 @@ class MainActivity : AppCompatActivity() {
      */
     private fun retryPendingInstall(attempt: Int) {
         val pending = pendingInstallApk ?: return
+        val onFinished: (Boolean) -> Unit = pendingInstallResult ?: {}
         if (isFinishing || isDestroyed) {
             pendingInstallApk = null
+            pendingInstallResult = null
+            onFinished(false)
             return
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
             pendingInstallApk = null
-            installApk(pending)
+            pendingInstallResult = null
+            installApk(pending, onFinished)
             return
         }
         if (attempt >= 20) {
             pendingInstallApk = null
+            pendingInstallResult = null
             logToFile("等待安装权限超时(约30s)，放弃续装；已下载的包保留在缓存目录，下次触发会复用")
+            onFinished(false)
             return
         }
         installRetryHandler.postDelayed({ retryPendingInstall(attempt + 1) }, 1500)
     }
 
-    /** 发起系统安装器（FileProvider URI） */
-    private fun performInstall(file: File) {
+    /** 发起系统安装器（FileProvider URI）；人工安装只能确认已交给系统，不能确认用户最终点了安装。 */
+    private fun performInstall(file: File, onFinished: (Boolean) -> Unit = {}) {
         try {
             logToFile("开始安装APK: ${file.absolutePath}, exists=${file.exists()}, size=${file.length()}")
             val apkUri = androidx.core.content.FileProvider.getUriForFile(
@@ -4988,9 +5299,11 @@ class MainActivity : AppCompatActivity() {
                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
+            onFinished(true)
         } catch (e: Exception) {
             logToFile("安装APK失败: ${e.message}")
             android.widget.Toast.makeText(this, "安装失败: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+            onFinished(false)
         }
     }
 
@@ -5023,61 +5336,146 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * root 静默安装：su 把包搬到 /data/local/tmp（应用私有目录 installer 读不到）→ pm install -r → 拉回自己。
-     * **自启必须写在同一条 shell 里**：换包时系统会杀掉本应用的全部进程，调用方拿不到返回值；
-     * 而这条 su 子进程已经换成 uid 0、不在被杀的进程组里，"装完再启动"这半句只有它替得我们说。
-     * 因此成功路径上本函数通常不会返回（进程已经没了），下一条日志靠不到 —— 版本是否真装上，
-     * 以重启后心跳回报的 version_code 为准。失败（返回 false）才回退到人工安装器。
-     * 只在 silentInstallReady() 判真之后调用（见 installApk），这里不再重复探测。
+     * root 静默安装：安装、HOME 重设与自启在同一 root shell 内完成，避免安装杀旧进程后丢掉自启。
+     * 返回 false 只表示安装失败；自启失败不回退重装，但会明确告警。
      */
     private fun silentInstall(file: File): Boolean {
+        val apkFile = file.canonicalFile
+        if (apkFile.parentFile != cacheDir.canonicalFile || apkFile.name != "xvj-update.apk" ||
+            !verifyApkSignature(apkFile)) {
+            logToFile("OTA: 静默安装包路径或签名校验失败", "WARN")
+            return false
+        }
+        val archiveInfo = packageManager.getPackageArchiveInfo(
+            apkFile.absolutePath, android.content.pm.PackageManager.GET_SIGNATURES
+        ) ?: return false
+        val expectedCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            archiveInfo.longVersionCode.toInt()
+        } else {
+            archiveInfo.versionCode
+        }
+        val currentCode = currentVersionCode()
+        if (archiveInfo.packageName != packageName || expectedCode <= currentCode) {
+            logToFile("OTA: 静默安装拒绝非本应用升级包", "WARN")
+            return false
+        }
+
         val tmp = "/data/local/tmp/xvj-update.apk"
-        // 开头先 rm：上一次失败留下的包不能被这次的 cp 追加/复用；rm -f 对不存在的文件也返回 0
-        // 自启那句带 MAIN+HOME 类目：不带类目会落进 standard 栈，之后按 HOME 键系统要在 home 栈
-        // 再起一个实例，两个实例共用同一个 MQTT clientId 互踢（理由见 bringSelfByRoot）
-        val sh = "rm -f $tmp && cp ${file.absolutePath} $tmp && chmod 644 $tmp && " +
-            "pm install -r $tmp && rm -f $tmp && sleep 3 && " +
-            // 覆盖安装后顺手把默认桌面钉回自己：量产的 root 盒子换包后若丢了 HOME 记录，
-            // 下次重启会停在系统"选择主屏幕"上（2026-11-17 台架实况），这一句就是开机落屏的保证
-            "cmd package set-home-activity $packageName/.MainActivity ; " +
-            "am start -a android.intent.action.MAIN -c android.intent.category.HOME" +
-            " -n $packageName/.MainActivity"
-        logToFile("OTA: 静默安装 ${file.name}（${file.length()} bytes），本机进程随后会被回收并自启")
-        val done = execAsRoot(sh, 180000)
-        val ok = done.first == 0
-        logToFile("OTA: 静默安装${if (ok) "完成" else "失败(code=${done.first})"}: ${done.second}",
-            if (ok) "INFO" else "WARN")
-        return ok
+        val tmpArg = shellQuote(tmp)
+        val component = shellQuote("$packageName/.MainActivity")
+        // 安装会杀掉旧进程，自启必须留在同一个 root shell 里，不能等 Kotlin 代码醒来后再补。
+        val installSh = "rm -f $tmpArg && cp ${shellQuote(apkFile.absolutePath)} $tmpArg && chmod 644 $tmpArg && " +
+            "{ pm install -r $tmpArg; irc=\$?; src=1; " +
+            "if [ \$irc -eq 0 ]; then cmd package set-home-activity $component && " +
+            "am start -a android.intent.action.MAIN -c android.intent.category.HOME -n $component; src=\$?; fi; " +
+            "rm -f $tmpArg; echo XVJ_INSTALL_RC=\$irc; echo XVJ_START_RC=\$src; [ \$irc -eq 0 ]; }"
+        logToFile("OTA: 静默安装 ${apkFile.name}（${apkFile.length()} bytes）")
+        val installed = execAsRoot(installSh, 120000)
+        val installRc = installed.second.substringAfter("XVJ_INSTALL_RC=", "").substringBefore(';').trim().toIntOrNull()
+        val startRc = installed.second.substringAfter("XVJ_START_RC=", "").substringBefore(';').trim().toIntOrNull()
+        if (installed.first != 0 || installRc != 0) {
+            logToFile("OTA: 静默安装失败(code=${installed.first}): ${installed.second}", "WARN")
+            return false
+        }
+        if (startRc != 0) logToFile("OTA: 安装成功但自启失败(code=$startRc): ${installed.second}", "WARN")
+        val installedCode = try {
+            val info = packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.GET_SIGNATURES)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt() else info.versionCode
+        } catch (e: Exception) {
+            logToFile("OTA: 安装成功但版本核实失败: ${e.message}", "WARN")
+            null
+        }
+        if (installedCode == null || installedCode != expectedCode || installedCode <= currentCode) {
+            logToFile("OTA: 安装成功但版本核实异常(实际=$installedCode, 预期=$expectedCode)，不回退重装", "WARN")
+        } else {
+            logToFile("OTA: 静默安装完成(versionCode=$installedCode)")
+        }
+        return true
+    }
+
+    /** API 26 以下没有 forcibly 接口，只能退回原 destroy 语义。 */
+    private fun destroyRootProcess(proc: Process) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly() else proc.destroy()
+        } catch (e: Exception) {}
     }
 
     /**
-     * 以 root 跑一条 shell，超时即杀进程（遇到要弹框授权的那种 su，不能让它把 OTA 线程吊死）。
-     * 先起守护线程把 stdout 读空再等退出：子进程输出塞满管道缓冲区会卡在 write，waitFor 就永远不返回。
+     * 以 root 跑一条 shell，合并 stderr 防管道阻塞；超时强杀并收尾进程、流和 reader。
      * @return (退出码, 用 "; " 拼起的输出)；超时或起不来时退出码为 -1。
      */
     private fun execAsRoot(sh: String, timeoutMs: Long): Pair<Int, String> {
         val proc = try {
-            Runtime.getRuntime().exec(arrayOf("/system/bin/su", "-c", sh))
+            ProcessBuilder("/system/bin/su", "-c", sh).redirectErrorStream(true).start()
         } catch (e: Exception) {
             return Pair(-1, "su 启动失败: ${e.message}")
         }
         val out = StringBuilder()
-        val reader = Thread {
+        var interrupted = false
+        var completed = false
+        fun joinReader(reader: Thread) {
+            while (reader.isAlive) {
+                try {
+                    reader.join()
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+        try {
+            proc.outputStream.close()
+            val reader = Thread {
+                try {
+                    proc.inputStream.bufferedReader().use { lines ->
+                        lines.forEachLine { line -> out.append(line).append("; ") }
+                    }
+                } catch (e: Exception) {}
+            }
+            reader.isDaemon = true
+            reader.start()
+            val waiter = Thread {
+                try {
+                    proc.waitFor()
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                }
+            }
+            waiter.isDaemon = true
+            waiter.start()
             try {
-                proc.inputStream.bufferedReader().forEachLine { line -> out.append(line).append("; ") }
-            } catch (e: Exception) {}
+                waiter.join(timeoutMs.coerceAtLeast(0))
+            } catch (e: InterruptedException) {
+                interrupted = true
+            }
+            completed = !waiter.isAlive
+            if (!completed) destroyRootProcess(proc)
+            try {
+                waiter.join(2000)
+            } catch (e: InterruptedException) {
+                interrupted = true
+            }
+            if (waiter.isAlive) destroyRootProcess(proc)
+            try {
+                reader.join(2000)
+            } catch (e: InterruptedException) {
+                interrupted = true
+            }
+            if (reader.isAlive) {
+                try { proc.inputStream.close() } catch (e: Exception) {}
+                joinReader(reader)
+            }
+            val output = out.toString().trim().trimEnd(';').trim()
+            return if (completed) Pair(proc.exitValue(), output) else Pair(-1, "超时 ${timeoutMs}ms: $output")
+        } catch (e: Exception) {
+            destroyRootProcess(proc)
+            return Pair(-1, "su 执行失败: ${e.message}")
+        } finally {
+            try { proc.outputStream.close() } catch (e: Exception) {}
+            try { proc.inputStream.close() } catch (e: Exception) {}
+            try { proc.errorStream.close() } catch (e: Exception) {}
+            if (!completed) destroyRootProcess(proc)
+            if (interrupted) Thread.currentThread().interrupt()
         }
-        reader.isDaemon = true
-        reader.start()
-        var code = -1
-        val waiter = Thread { code = try { proc.waitFor() } catch (e: Exception) { -1 } }
-        waiter.start()
-        waiter.join(timeoutMs)
-        if (waiter.isAlive) {
-            try { proc.destroy() } catch (e: Exception) {}
-            return Pair(-1, "超时 ${timeoutMs}ms: $out")
-        }
-        return Pair(code, out.toString().trim())
     }
 
     /**
@@ -5207,67 +5605,129 @@ class MainActivity : AppCompatActivity() {
     // 所以应用被 HOME 键最小化、或已退出到桌面时照样截得到，而且截到的正是当时屏上的原厂桌面 ——
     // 现场要看的"那间房现在屏上是什么"包含这种情况。唯一前提是进程还活着（没被杀），否则命令收不到。
 
+    private fun joinCaptureThread(thread: Thread, timeoutMs: Long): Boolean {
+        return try {
+            thread.join(timeoutMs)
+            !thread.isAlive
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    /** API 24/25 没有 destroyForcibly，退回 destroy + 关流；API 26+ 必须强制回收。 */
+    private fun destroyCaptureProcess(proc: Process) {
+        try { proc.destroy() } catch (e: Exception) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try { proc.destroyForcibly() } catch (e: Exception) {}
+        }
+    }
+
+    private fun closeCaptureStreams(proc: Process) {
+        try { proc.inputStream.close() } catch (e: Exception) {}
+        try { proc.errorStream.close() } catch (e: Exception) {}
+        try { proc.outputStream.close() } catch (e: Exception) {}
+    }
+
     /**
      * root screencap 出一张全屏 PNG，从 stdout 直接收（不落设备磁盘，省掉临时文件的归属与清理）。
+     * stdout/stderr 同时排空，避免任一管道写满把 screencap 卡死；退出、超时和中断都在 finally 里
+     * 强制回收进程、关闭三条流并 join 辅助线程。exec 让 su 的 shell 尽量直接替换成 screencap。
      * 判据用 PNG 魔数：su 或 screencap 不存在时会把错误文本吐到 stdout，那不是图。
      * @return PNG 字节；拿不到就 null
      */
     private fun captureScreenPng(): ByteArray? {
         val proc = try {
-            Runtime.getRuntime().exec(arrayOf("/system/bin/su", "-c", "screencap -p"))
+            Runtime.getRuntime().exec(arrayOf("/system/bin/su", "-c", "exec screencap -p"))
         } catch (e: Exception) {
             logToFile("实时截图：su 起不来（${e.message}），这台机器大概没 root", "WARN", "SYNC", "SCREENSHOT")
             return null
         }
-        var png: ByteArray? = null
+        val pngOut = java.io.ByteArrayOutputStream()
         var overSize = false
+        var stdoutDone = false
+        var exitCode = -1
         val reader = Thread {
-            val buf = java.io.ByteArrayOutputStream()
             try {
-                val inp = proc.inputStream
-                val chunk = ByteArray(64 * 1024)
-                while (true) {
-                    val n = inp.read(chunk)
-                    if (n < 0) break
-                    buf.write(chunk, 0, n)
-                    if (buf.size() > SHOT_MAX_PNG_BYTES) {
-                        overSize = true
-                        try { proc.destroy() } catch (e: Exception) {}
-                        break
+                proc.inputStream.use { input ->
+                    val chunk = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) {
+                            stdoutDone = true
+                            break
+                        }
+                        val remaining = SHOT_MAX_PNG_BYTES + 1 - pngOut.size()
+                        if (n > remaining) {
+                            pngOut.write(chunk, 0, remaining)
+                            overSize = true
+                            destroyCaptureProcess(proc)
+                            break
+                        }
+                        pngOut.write(chunk, 0, n)
                     }
                 }
-                png = buf.toByteArray()
             } catch (e: Exception) {
-                // 超时或超长被 destroy 时，读线程必然抛在这里；真正的判废在下面的 overSize/退出码
+                // 超时/超长/中断关流时读线程会抛在这里；stdoutDone 保持 false。
             }
         }
+        val stderrDrain = Thread {
+            try {
+                proc.errorStream.use { input ->
+                    val chunk = ByteArray(8192)
+                    while (input.read(chunk) >= 0) { /* 只排空，错误文本不占内存 */ }
+                }
+            } catch (e: Exception) {}
+        }
+        val waiter = Thread {
+            exitCode = try { proc.waitFor() } catch (e: Exception) { -1 }
+        }
         reader.isDaemon = true
+        stderrDrain.isDaemon = true
+        waiter.isDaemon = true
+        try { proc.outputStream.close() } catch (e: Exception) {}
         reader.start()
-        var code = -1
-        val waiter = Thread { code = try { proc.waitFor() } catch (e: Exception) { -1 } }
+        stderrDrain.start()
         waiter.start()
-        waiter.join(SHOT_TIMEOUT_MS)
-        if (waiter.isAlive) {
-            try { proc.destroy() } catch (e: Exception) {}
-            logToFile("实时截图：screencap 超过 ${SHOT_TIMEOUT_MS}ms 没出图，放弃", "WARN", "SYNC", "SCREENSHOT")
-            return null
+        return try {
+            if (!joinCaptureThread(waiter, SHOT_TIMEOUT_MS)) {
+                logToFile(
+                    if (Thread.currentThread().isInterrupted) "实时截图：抓屏已取消"
+                    else "实时截图：screencap 超过 ${SHOT_TIMEOUT_MS}ms 没退出，放弃",
+                    "WARN", "SYNC", "SCREENSHOT"
+                )
+                null
+            } else if (Thread.currentThread().isInterrupted) {
+                logToFile("实时截图：抓屏已取消", "WARN", "SYNC", "SCREENSHOT")
+                null
+            } else if (!joinCaptureThread(reader, SHOT_CLEANUP_MS) ||
+                !joinCaptureThread(stderrDrain, SHOT_CLEANUP_MS)) {
+                logToFile("实时截图：screencap 输出流未在限定时间内收尾，放弃", "WARN", "SYNC", "SCREENSHOT")
+                null
+            } else if (overSize || !stdoutDone) {
+                logToFile("实时截图：PNG 超过 ${SHOT_MAX_PNG_BYTES / 1024 / 1024}MB 或输出不完整，判废",
+                    "WARN", "SYNC", "SCREENSHOT")
+                null
+            } else {
+                val bytes = pngOut.toByteArray()
+                if (bytes.size < 1024 || exitCode != 0) {
+                    logToFile("实时截图：screencap 退出码 $exitCode，收到 ${bytes.size}B",
+                        "WARN", "SYNC", "SCREENSHOT")
+                    null
+                } else if (!(bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+                        bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte())) {
+                    logToFile("实时截图：stdout 不是 PNG（su 存在但跑不了 screencap？）",
+                        "WARN", "SYNC", "SCREENSHOT")
+                    null
+                } else bytes
+            }
+        } finally {
+            destroyCaptureProcess(proc)
+            closeCaptureStreams(proc)
+            joinCaptureThread(waiter, SHOT_CLEANUP_MS)
+            joinCaptureThread(reader, SHOT_CLEANUP_MS)
+            joinCaptureThread(stderrDrain, SHOT_CLEANUP_MS)
         }
-        reader.join(2000)
-        if (overSize) {
-            logToFile("实时截图：PNG 超过 ${SHOT_MAX_PNG_BYTES / 1024 / 1024}MB，判废", "WARN", "SYNC", "SCREENSHOT")
-            return null
-        }
-        val bytes = png
-        if (bytes == null || bytes.size < 1024 || code != 0) {
-            logToFile("实时截图：screencap 退出码 $code，收到 ${bytes?.size ?: 0}B", "WARN", "SYNC", "SCREENSHOT")
-            return null
-        }
-        if (!(bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
-                bytes[2] == 'N'.code.toByte() && bytes[3] == 'G'.code.toByte())) {
-            logToFile("实时截图：stdout 不是 PNG（su 存在但跑不了 screencap？）", "WARN", "SYNC", "SCREENSHOT")
-            return null
-        }
-        return bytes
     }
 
     /**
@@ -5284,6 +5744,7 @@ class MainActivity : AppCompatActivity() {
         val scaled = BitmapFactory.decodeByteArray(png, 0, png.size,
             BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
         return try {
+            if (Thread.currentThread().isInterrupted) return null
             val dst = if (scaled.width > SHOT_MAX_WIDTH) {
                 val h = (scaled.height.toLong() * SHOT_MAX_WIDTH / scaled.width).toInt().coerceAtLeast(1)
                 Bitmap.createScaledBitmap(scaled, SHOT_MAX_WIDTH, h, true)
@@ -5301,41 +5762,77 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 把 JPEG 送回服务端给的 upload_url，令牌放在 x-shot-token 头里（不进 URL：日志会打 URL，
-     * 令牌进了日志就等于进了任何能看到日志的人手里）。
-     * @return HTTP 状态码；连不上或抛异常都是 -1
+     * 令牌进了日志就等于进了任何能看到日志的人手里）。入口再次校验信任边界，且不接受取消/过期任务。
+     * @return HTTP 状态码；连不上、被拒绝或抛异常都是 -1
      */
     private fun postScreenshot(url: String, token: String, jpeg: ByteArray): Int {
+        if (!isTrustedServerUrl(url) || Thread.currentThread().isInterrupted || shotExecutor.isShutdown) return -1
         var conn: java.net.HttpURLConnection? = null
         return try {
             conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            activeShotConnection = conn
+            // onDestroy 可能在 openConnection 与这行检查之间完成 shutdownNow + disconnect，补一次自查。
+            if (Thread.currentThread().isInterrupted || shotExecutor.isShutdown) return -1
             conn.requestMethod = "POST"
             conn.connectTimeout = 8000
             conn.readTimeout = 10000
             conn.doOutput = true
+            conn.useCaches = false
+            conn.setFixedLengthStreamingMode(jpeg.size)
             conn.setRequestProperty("Content-Type", "image/jpeg")
             conn.setRequestProperty("x-shot-token", token)
             conn.outputStream.use { it.write(jpeg) }
+            if (Thread.currentThread().isInterrupted || shotExecutor.isShutdown) return -1
             val code = conn.responseCode
-            try { conn.inputStream.readBytes() } catch (e: Exception) { /* 非 2xx 时正文在 errorStream，状态码够用 */ }
+            // 正文没有调用价值；有界排空并关流，避免 readBytes 被异常响应撑爆内存。
+            val response = if (code in 200..299) conn.inputStream else conn.errorStream
+            response?.use { input ->
+                val chunk = ByteArray(8192)
+                var total = 0
+                while (total < 64 * 1024) {
+                    val n = input.read(chunk, 0, minOf(chunk.size, 64 * 1024 - total))
+                    if (n < 0) break
+                    total += n
+                }
+            }
             code
         } catch (e: Exception) {
             -1
         } finally {
+            if (conn != null && activeShotConnection === conn) activeShotConnection = null
             try { conn?.disconnect() } catch (e: Exception) {}
         }
     }
 
-    /** 截图一整个回合：拍 → 压 → 传。只在 shotExecutor 上跑（同一时刻最多一张，见【A-16】）。 */
-    private fun captureAndUploadScreenshot(url: String, token: String) {
-        val png = captureScreenPng() ?: return
-        val jpeg = encodeShotJpeg(png)
-        if (jpeg == null) {
-            logToFile("实时截图：${png.size / 1024}KB PNG 解不动或转 JPEG 失败", "WARN", "SYNC", "SCREENSHOT")
-            return
+    /** 排队和执行都受同一截止时间约束；取消或过期任务不抓屏、不编码、不上传。 */
+    private fun shotTaskCurrent(deadlineMs: Long): Boolean {
+        if (!Thread.currentThread().isInterrupted && !shotExecutor.isShutdown &&
+            SystemClock.elapsedRealtime() < deadlineMs) return true
+        logToFile("实时截图：任务已取消或过期，放弃", "WARN", "SYNC", "SCREENSHOT")
+        return false
+    }
+
+    /** 截图一整个回合：拍 → 压 → 传，结束后按真实结果回一次命令回执。 */
+    private fun captureAndUploadScreenshot(url: String, token: String, deadlineMs: Long, cmdId: String) {
+        val code = run {
+            if (!shotTaskCurrent(deadlineMs)) return@run -2
+            val png = captureScreenPng() ?: return@run -1
+            if (!shotTaskCurrent(deadlineMs)) return@run -2
+            val jpeg = encodeShotJpeg(png)
+            if (!shotTaskCurrent(deadlineMs)) return@run -2
+            if (jpeg == null) {
+                logToFile("实时截图：${png.size / 1024}KB PNG 解不动或转 JPEG 失败", "WARN", "SYNC", "SCREENSHOT")
+                return@run -1
+            }
+            val result = postScreenshot(url, token, jpeg)
+            if (result in 200..299) {
+                logToFile("实时截图：${png.size / 1024}KB PNG → ${jpeg.size / 1024}KB JPEG，服务端回 $result",
+                    "INFO", "SYNC", "SCREENSHOT")
+            }
+            result
         }
-        val code = postScreenshot(url, token, jpeg)
-        logToFile("实时截图：${png.size / 1024}KB PNG → ${jpeg.size / 1024}KB JPEG，服务端回 $code",
-            if (code in 200..299) "INFO" else "WARN", "SYNC", "SCREENSHOT")
+        if (code in 200..299) publishAck(cmdId, true)
+        else publishAck(cmdId, false, if (code == -2) "TIMEOUT" else "CAPTURE_FAILED")
     }
 
     // ========== 多窗口系统实现 ==========
@@ -5357,14 +5854,34 @@ class MainActivity : AppCompatActivity() {
      *      （不指定 folderId，于是播 A 幕第一个有素材的文件夹）。
      * 必须在主线程调用（含 addView/removeView），所有调用点都已 post 到 mqttHandler。
      */
-    private fun applySceneConfigs(scenes: JSONObject?, force: Boolean = false, refreshIfStale: Boolean = false) {
-        if (exited) {
+    private fun applySceneConfigs(scenes: JSONObject?, force: Boolean = false, refreshIfStale: Boolean = false): Boolean {
+        if (exited || isDestroyed) {
             // 退出期间任何配置落地都不许动画面：退出中云端改了窗口、rev 对账补发 sync、
             // update_windows 因屏上无窗口回落到全量重建 —— 三条都会在桌面身后把解码器拉起来。
             // 出退出只认 setExited(false) 这一条路；配置本身已照常落 prefs，那份 scenes_json 到时见【A-15】。
             logToFile("已退出到桌面，场景配置落地已忽略（唤回后按最新配置重建）", "WARN", "WINDOW", "DESKTOP")
-            return
+            return false
         }
+        if (scenes == null) {
+            Log.w(TAG, "applySceneConfigs: scenes 为空")
+            logToFile("scenes 为空，跳过窗口配置", "WARN", "WINDOW", "CONFIG")
+            return false
+        }
+        val fp = scenesFingerprint(scenes)
+        if (!force && fp == appliedScenesFp) {
+            // 拆窗后的建窗仍归旧代际所有；重复配置不能作废它，也不能提前报已应用。
+            if (postTeardownHealPending) {
+                logToFile("拆窗回收中的相同配置保持原代际，等待建窗完成", "INFO", "WINDOW", "REBUILD")
+                return false
+            }
+            // 指纹只比配置：素材对账新落了文件/服务端删了素材时它一个字都不变，得让原地换清单
+            // 跑一遍（playlistStale 才看得到磁盘）。原地做不到（试播中/屏上没账）就保持现状 ——
+            // 一次同步绝不因此整屏重建，那正是【#224】94MB/轮的漏。
+            if (refreshIfStale && applySceneChangesInPlace(scenes, fp)) return true
+            logToFile("scenes 与屏上一致（指纹 $fp），跳过全量重建", "INFO", "WINDOW", "SKIP")
+            return true
+        }
+        val generation = ++sceneGeneration
         logToFile("开始应用场景配置", "INFO", "WINDOW", "CONFIG")
         // 有新配置在跑：作废被节流挂起的那份，让落地永远是最新的（旧场景稍后回灌会把画面倒回去）。
         // 万一下发的是不带窗口的局部载荷，丢掉的那次结构变更由 rev 对账在下个心跳补回来。
@@ -5372,27 +5889,10 @@ class MainActivity : AppCompatActivity() {
         rebuildGateRetry = null
         healWaitRetry?.let { mqttHandler.removeCallbacks(it) }
         healWaitRetry = null
-        if (scenes == null) {
-            Log.w(TAG, "applySceneConfigs: scenes 为空")
-            logToFile("scenes 为空，跳过窗口配置", "WARN", "WINDOW", "CONFIG")
-            return
-        }
-        // 幂等闸门：同一条链路常常 apply 两次（指令进来一次、素材对账收尾一次），
-        // 冷启动缓存 + auth_result 也是同一份配置。指纹没变就别把视频从头播一遍。
-        // 记在末尾：中途抛异常时不算"已应用"，下一份相同载荷还会重试。
-        val fp = scenesFingerprint(scenes)
-        if (!force && fp == appliedScenesFp) {
-            // 指纹只比配置：素材对账新落了文件/服务端删了素材时它一个字都不变，得让原地换清单
-            // 跑一遍（playlistStale 才看得到磁盘）。原地做不到（试播中/屏上没账）就保持现状 ——
-            // 一次同步绝不因此整屏重建，那正是【#224】94MB/轮的漏。
-            if (refreshIfStale && applySceneChangesInPlace(scenes, fp)) return
-            logToFile("scenes 与屏上一致（指纹 $fp），跳过全量重建", "INFO", "WINDOW", "SKIP")
-            return
-        }
         // 差集闸门：能原地做的绝不推倒整屏。台架实测每整屏重建一次，内核侧净留约 97MB dma-buf 且永不归还
         // （4GB 的板子，5 轮从 1.14GB 涨到 1.63GB，关窗也不降），十几轮就够 lmkd 开杀 —— 而日常那些"改了个映射"
         // "推了新素材"根本不需要动播放器，把 6 路解码器全部重来一遍才是漏的源头。
-        if (!force && applySceneChangesInPlace(scenes, fp)) return
+        if (!force && applySceneChangesInPlace(scenes, fp)) return true
 
         // 冷启动低内存闸门（#228）：进程刚起来就要一次性建齐所有窗口 surface + 解码器输出池，
         // lmkd 正好在这个窗口开杀；杀了就重启、重启又倒在同一处，codec2 里没归还的 dma-buf
@@ -5415,7 +5915,7 @@ class MainActivity : AppCompatActivity() {
                     logToFile("冷启动可用内存仅 ${avail}MB，延后 3s 建窗口（已等 ${(now - coldStartGateSince) / 1000}s，" +
                         "上限 ${COLD_START_HOLD_MS / 1000}s）", "WARN", "WINDOW", "CONFIG")
                     mqttHandler.postDelayed(r, COLD_START_RETRY_MS)
-                    return
+                    return false
                 }
             }
         }
@@ -5432,7 +5932,7 @@ class MainActivity : AppCompatActivity() {
             logToFile("整屏重建过于频繁（距上次 ${rebuildNow - lastRebuildAtMs}ms），延后 ${REBUILD_DEFER_MS}ms 再应用",
                 "WARN", "WINDOW", "REBUILD")
             mqttHandler.postDelayed(r, REBUILD_DEFER_MS)
-            return
+            return false
         }
 
         // 拆窗后的回收还在路上（后台线程杀 HAL + 等 1.2s）：这份新配置先排队，别在空屏上再拆一遍，
@@ -5445,7 +5945,7 @@ class MainActivity : AppCompatActivity() {
             healWaitRetry = r
             logToFile("解码器缓冲回收中，配置延后 ${REBUILD_HEAL_SETTLE_MS}ms 再应用", "WARN", "WINDOW", "REBUILD")
             mqttHandler.postDelayed(r, REBUILD_HEAL_SETTLE_MS)
-            return
+            return false
         }
         lastRebuildAtMs = rebuildNow
 
@@ -5500,13 +6000,15 @@ class MainActivity : AppCompatActivity() {
                 mqttHandler.post {
                     postTeardownHealPending = false
                     healWaitRetry = null
+                    if (generation != sceneGeneration) return@post
                     // 回收这一两秒里可能已经退出到桌面了：别在桌面身后把窗口建回来
                     if (!exited) createWindowsForScenes(scenes, fp)
                 }
             }.apply { isDaemon = true }.start()
-            return
+            return false
         }
         createWindowsForScenes(scenes, fp)
+        return true
     }
 
     /**
@@ -5608,8 +6110,9 @@ class MainActivity : AppCompatActivity() {
                 if (pacingMs > 0 && paced > 0) {
                     val delay = minOf(paced * pacingMs, 3 * pacingMs)
                     // 排上之后这段时间里可能退出到桌面或又被重建：别把解码器再点着一次
+                    val player = windowPlayers[p.winId]
                     mqttHandler.postDelayed({
-                        if (!exited && windowPlayers.containsKey(p.winId)) playFolderInWindow(p.winId, fk, scenes)
+                        if (!exited && windowPlayers[p.winId] === player) playFolderInWindow(p.winId, fk, scenes)
                     }, delay.toLong())
                 } else {
                     playFolderInWindow(p.winId, fk, scenes)
@@ -5903,7 +6406,8 @@ class MainActivity : AppCompatActivity() {
      * 仅几何/视觉属性变化 → 原地改 LayoutParams/alpha/遮罩/矩阵，播放器持续播放不重建；
      * 结构变化（窗口增删/内容签名/显隐/z序/播放设置）→ 回退 applySceneConfigs 全量重建。
      */
-    private fun applyLiveWindowUpdate(scenes: JSONObject) {
+    private fun applyLiveWindowUpdate(scenes: JSONObject): Boolean {
+        if (exited || isDestroyed) return false
         val desired = enabledWindowsSorted(scenes)
         val desiredIds = desired.map { it.first }
 
@@ -5926,8 +6430,7 @@ class MainActivity : AppCompatActivity() {
             // 只报"交给配置落地"，不报结果：播放设置翻转/换格这类在 applySceneConfigs 里会走原地换清单，
             // 真正释放播放器的全量重建由那边自己打一条（否则复测按这行数重建次数会把原地算成重建）
             logToFile("实时更新含结构变化，交给配置落地判定（原地优先）", "INFO", "WINDOW", "CONFIG")
-            applySceneConfigs(scenes)
-            return
+            return applySceneConfigs(scenes)
         }
 
         for ((winId, w) in desired) {
@@ -5987,6 +6490,7 @@ class MainActivity : AppCompatActivity() {
         appliedScenesFp = scenesFingerprint(scenes)
         appliedPlaySettingsJson = playSettingsJson(scenes)
         Log.d(TAG, "applyLiveWindowUpdate: 轻量应用 ${desired.size} 个窗口")
+        return true
     }
 
     /**
@@ -6425,7 +6929,8 @@ class MainActivity : AppCompatActivity() {
             return false
         }
         val cur = auxPresentation
-        if (cur != null && cur.display.displayId == target.displayId) return true
+        val targetKey = displayKey(target)
+        if (cur != null && cur.display.displayId == target.displayId && auxDisplayKey == targetKey) return true
         dismissAuxPresentation()
         return try {
             val root = FrameLayout(this)
@@ -6438,6 +6943,7 @@ class MainActivity : AppCompatActivity() {
             auxPresentation = p
             auxRoot = root
             auxDisplayId = target.displayId
+            auxDisplayKey = targetKey
             val px = auxScreenPx()
             logToFile("副屏演示窗口已开：display ${target.displayId} ${target.name} ${px[0]}×${px[1]}",
                 "INFO", "WINDOW", "AUX")
@@ -6449,6 +6955,7 @@ class MainActivity : AppCompatActivity() {
             auxRoot = null
             auxPanelBlackout = null
             auxDisplayId = -1
+            auxDisplayKey = ""
             false
         }
     }
@@ -6462,6 +6969,7 @@ class MainActivity : AppCompatActivity() {
         fxColorAux = null
         auxRoot = null
         auxDisplayId = -1
+        auxDisplayKey = ""
         val p = auxPresentation ?: return
         auxPresentation = null
         try { p.dismiss() } catch (e: Exception) {}
@@ -6474,18 +6982,26 @@ class MainActivity : AppCompatActivity() {
         val l = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) { onAuxDisplaysChanged("接入显示 $displayId") }
             override fun onDisplayRemoved(displayId: Int) { onAuxDisplaysChanged("移出显示 $displayId") }
-            override fun onDisplayChanged(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) { onAuxDisplaysChanged("显示参数变化 $displayId") }
         }
         dm.registerDisplayListener(l, mqttHandler)
         displayListener = l
     }
 
-    /** 主线程：副屏状态变了（接入/移出）就重开演示窗口并整屏重建 —— 窗口要换根，原地换算不出来 */
+    private fun displayKey(display: Display): String {
+        val size = android.graphics.Point()
+        display.getRealSize(size)
+        return "${display.displayId}:${size.x}x${size.y}:${display.rotation}:${display.refreshRate}"
+    }
+
+    /** 主线程：副屏状态变了（接入/移出/尺寸变率变化）就重开演示窗口并整屏重建 */
     private fun onAuxDisplaysChanged(why: String) {
         if (exited) return
-        val before = auxDisplayId
+        val before = auxDisplayKey
+        val mainBefore = screenPx().joinToString("x")
         val on = syncAuxPresentation()
-        if ((before != -1) == on) return
+        if (before == auxDisplayKey && mainBefore == screenPx().joinToString("x") &&
+            (before.isNotEmpty()) == on) return
         logToFile("副屏状态变化（$why）：${if (on) "已接入，按新配置重建画面" else "已断开，副屏窗口暂不渲染（主屏保持主区）"}",
             "INFO", "WINDOW", "AUX")
         val cached = appliedScenes ?: prefs.getString("scenes_json", null)?.let {
@@ -7846,8 +8362,7 @@ class MainActivity : AppCompatActivity() {
     /** 黑幕有效 alpha = max(墙板全关, 特效黑场)；频闪再按 50% 占空压到 1/0 */
     private fun updateFxCurtains() {
         val base = maxOf(if (panelBlackoutOn) 1f else 0f, fxBlackout)
-        // 墙板全关始终盖得住：频闪不许把全关打成半透
-        val shown = if (panelBlackoutOn) 1f else if (fxStrobeHz > 0f) (if (fxStrobeOn) 1f else 0f) else base
+        val shown = base * if (fxStrobeHz > 0f && !panelBlackoutOn) (if (fxStrobeOn) 1f else 0f) else 1f
         applyFxCurtain(flSurface, true, shown)
         applyFxCurtain(auxRoot, false, shown)
     }
@@ -8128,7 +8643,11 @@ class MainActivity : AppCompatActivity() {
     private fun publishAck(cmdId: String, ok: Boolean, err: String? = null) {
         if (cmdId.isEmpty()) return
         val id = prefs.getString("device_id", null)?.takeIf { it.isNotEmpty() }
-            ?: deviceId.takeIf { it.isNotEmpty() } ?: return
+            ?: deviceId.takeIf { it.isNotEmpty() }
+        if (id == null) {
+            synchronized(cmdAckCache) { cmdInFlight.remove(cmdId) }
+            return
+        }
         val payload = JSONObject().apply {
             put("cmd_id", cmdId)
             put("ok", ok)
@@ -8136,7 +8655,10 @@ class MainActivity : AppCompatActivity() {
             if (appliedRev.isNotEmpty()) put("rev", appliedRev)
             put("ts", System.currentTimeMillis())
         }.toString()
-        synchronized(cmdAckCache) { cmdAckCache[cmdId] = payload }
+        synchronized(cmdAckCache) {
+            cmdAckCache[cmdId] = payload
+            cmdInFlight.remove(cmdId)
+        }
         mqttClient?.publish("xvj/device/$id/ack", payload.toByteArray(), 1, false)
         logToFile("命令回执 cmd_id=$cmdId ok=$ok${if (!ok) " err=${err ?: ""}" else ""}", "INFO", "MQTT", "ACK")
     }

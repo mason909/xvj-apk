@@ -35,10 +35,12 @@ jobs:
       env:
         KS_B64: ${{ secrets.XVJ_DEBUG_KEYSTORE }}
       run: |
+        set -euo pipefail
         if [ -z "$KS_B64" ]; then
-          echo "::warning::未配置 secret XVJ_DEBUG_KEYSTORE，本次将用 runner 随机 debug keystore 签名（设备无法覆盖安装/OTA）"
-          exit 0
+          echo "::error::缺少签名 secret XVJ_DEBUG_KEYSTORE，禁止生成随机签名 APK"
+          exit 1
         fi
+        trap 'rm -f /tmp/seed.p12' EXIT
         mkdir -p "$HOME/.android"
         printf '%s' "$KS_B64" | base64 -d > /tmp/seed.p12
         # openssl 生成的 p12 会被 AGP 判为不适用并静默重生成随机钥匙，必须用 runner 自己的
