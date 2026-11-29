@@ -1,6 +1,6 @@
 ---
 status: active
-last_verified: 2026-11-28
+last_verified: 2026-11-29
 source_of_truth: xvj-apk/.github/workflows/build.yml
 AIGC:
     ContentProducer: Minimax Agent AI
@@ -14,7 +14,7 @@ AIGC:
 
 # XVJ Android APK 构建指南
 
-> 状态：活跃。最后核对：2026-11-28。正式产物统一走 GitHub Actions，本地 Gradle 仅用于调试。
+> 状态：活跃。最后核对：2026-11-29。正式产物统一走 GitHub Actions，本地 Gradle 仅用于调试。
 
 ## 1. 当前构建入口
 
@@ -29,7 +29,7 @@ AIGC:
 
 | Secret | 用途 | 缺失后果 |
 | --- | --- | --- |
-| `XVJ_DEBUG_KEYSTORE` | Base64 编码的固定 debug keystore | CI 会警告并可能生成随机签名，无法覆盖安装/OTA |
+| `XVJ_DEBUG_KEYSTORE` | Base64 编码的固定 debug keystore | 缺少时 CI 直接失败，禁止生成随机签名 APK |
 | `XVJ_MQTT_DEVICE_PW` | 写入 `BuildConfig.MQTT_DEVICE_PASSWORD` | APK 无法通过 broker 鉴权 |
 
 固定证书 SHA-256 必须以 workflow 日志输出为准：

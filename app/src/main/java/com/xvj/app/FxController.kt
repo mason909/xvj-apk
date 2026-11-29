@@ -94,7 +94,7 @@ class FxController(
 
     /** 当前生效值（raw），snapshot/诊断用 */
     private val state = HashMap<FxKind, Int>()
-    /** 当前生效值最后由谁落地；DMX 首帧只记基线，不算取得画面所有权 */
+    /** 记录最后实际落地来源；DMX 首帧不调用 sink，但非释放基线仍参与占用判定。 */
     private val appliedOwner = HashMap<FxKind, FxOwner>()
     /** DMX 各通道最近一次电平：判"DMX 持有"用，归零即让权 */
     private val dmxValue = HashMap<FxKind, Int>()

@@ -269,7 +269,7 @@ class MainActivity : AppCompatActivity() {
     /**
      * 上一帧 20 路通道值；null = 刚开链路还没收到过帧（首帧只当基线，不触发）。
      * 值变动（且新值非零）才算"按了一次"，落到 [PanelSource.Dmx] 与 485 共用同一套切格逻辑。
-     * 调格只认 [DMX_FOLDER_CHANNEL] 这一路，其余通道照存不认（副板 20 路都可能变，基线得整帧对比）。
+     * 调格只认 [DMX_FOLDER_CHANNEL] 这一路，通道 2~7 交 [FxController]；20 路均参与首帧基线。
      */
     private var dmxPrev: IntArray? = null
     /** 收到的帧去重台账：心跳带回云端做排障可见，学习模式的候选列表也从它出（主线程读写） */
@@ -3378,7 +3378,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             if (cmdId.isNotEmpty()) {
-                // 命令来在 Paho 线程、回执写主线程，缓存与在途集合共用一把锁
+                // 命令可在 Paho 线程处理，回执可在 Paho/主线程发布；缓存与在途集合共用锁。
                 var duplicatePayload: String? = null
                 synchronized(cmdAckCache) {
                     duplicatePayload = cmdAckCache[cmdId]
@@ -4064,7 +4064,7 @@ class MainActivity : AppCompatActivity() {
      * 回落到"按文件数"计——每个任务按 1 字节算，进度仍是单调的。部分有 size 时，0 大小的任务
      * 按已知任务的中位数折算（不用平均数：一个 2GB 素材会把平均数撑爆、让其余小文件瞬间跑完）。
      *
-     * 计划阶段（syncFolderWithIds）已经把 md5 一致的、304 命中的都尽量剔掉了，剩下的是真要下载的；
+     * 计划阶段只按本地 MD5、以及无缓存时的 size 剔除；304 只能在执行阶段命中。
      * 但 downloadWithETag 仍可能返回 UNCHANGED（这条路径的 ETag 未变 → 304，见 syncFolderWithIds 的判定顺序），
      * 此时按"整只文件大小"计入已完成字节，否则进度条会卡在最后几个文件上下不来。
      * 失败的（FAILED）同样计入已完成：进度条是"跑到哪儿了"，不是"成没成"，成败由返回值交代。
@@ -4876,7 +4876,7 @@ class MainActivity : AppCompatActivity() {
     //   2) 云端推送：handleCommand 的 action:'update'，命令体自带完整 url + version + version_code + md5
     // downloadAndInstall 的门禁顺序：
     //   可信 URL → 固定 .part 文件下载 → 体积/MD5/包名/签名/versionCode → 原子替换 cacheDir 内目标
-    // 复用目标包也重新过同一套校验；安装阶段与自启分开，root 安装失败不回退成成功或误自启。
+    // 复用目标包也重新过同一套校验；安装与 HOME/自启在同一 root shell，退出码分别判定，安装失败不自启，自启失败不回退重装。
     // 没有 root 时弹确认框走系统安装器，缺"安装未知应用"权限时由 onResume 续装。
 
     /** 版本号只用于显示和流程锁，不能进入文件名或 shell。 */
@@ -7028,7 +7028,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 窗口几何 [x, y, width, height]（设备 px）：编辑器画布与这里共用同一把尺（房间 config.output，
-     * 没设时 [DESIGN_W]×[DESIGN_H] 设计稿），先按 [canvasView] 取本机承担的那一块（单口主屏只取右半），
+     * 没设时 [DESIGN_W]×[DESIGN_H] 设计稿），先按 [canvasView] 取本机承担的那一块
+     * （单屏取全基准；组合画布主屏取左 16:9 区；仅旧 7680 切片档取右半），
      * 再把设计坐标按 屏宽/可见区宽、屏高/可见区高 两个轴向分别换算 —— 可见区与屏同比例时正方形落屏还是正方形。
      * 上下限不是为了好看，是为了兜住手写 config 的极端值：width=999999 会真去申请一百万像素的
      * TextureView，平板上是会 OOM 的。界外一律按基准的倍数给（-1×基准 到 2×基准），换一把尺不用改字面量。

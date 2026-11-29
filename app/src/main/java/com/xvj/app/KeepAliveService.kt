@@ -180,8 +180,8 @@ class KeepAliveService : Service() {
     }
 
     /**
-     * 系统僵死时的自救：root 重启。没有 root / su 没授权时命令会立刻非 0 退出，
-     * 这里如实回 false，让调用方继续原来的拉起动作，冷却期也不消耗。
+     * root 重启在后台执行，最多等 10 秒，结果经 done 回调返回；失败、超时或冷却时回调 false，
+     * 由调用方继续拉起画面。
      */
     private fun tryRootReboot(done: (Boolean) -> Unit) {
         val sp = getSharedPreferences(PREFS, MODE_PRIVATE)
