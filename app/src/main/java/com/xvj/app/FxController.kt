@@ -129,13 +129,13 @@ class FxController(
         if (now - last < THROTTLE_MS) return FxResult.NoOp
         dmxApplied[kind] = raw
         dmxThrottleAt[kind] = now
-        return land(kind, raw, owner)
+        return land(kind, raw, FxOwner.DMX)
     }
 
     private fun applyRemote(kind: FxKind, raw: Int): FxResult {
         if (holdsByDmx(kind)) return FxResult.RejectedBusy
         if ((state[kind] ?: neutral(kind)) == raw) return FxResult.NoOp
-        return land(kind, raw, owner)
+        return land(kind, raw, FxOwner.REMOTE)
     }
 
     private fun land(kind: FxKind, raw: Int, owner: FxOwner): FxResult {

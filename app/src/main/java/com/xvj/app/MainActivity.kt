@@ -4091,7 +4091,7 @@ class MainActivity : AppCompatActivity() {
             val progressCb: (Long) -> Unit = { downloadedBytes ->
                 updateSyncProgress(done + downloadedBytes, total, tasks.size, idx, t.filename)
             }
-            when (downloadWithETag(t.url, t.destFile, t.size, t.md5, progressCb) { isCurrent() }) {
+            when (downloadWithETag(t.url, t.destFile, t.size, t.md5, progressCb, { isCurrent() })) {
                 DownloadResult.WRITTEN -> written++
                 DownloadResult.FAILED -> failed++
                 DownloadResult.UNCHANGED -> { /* 本地已是最新，两个计数都不加 */ }

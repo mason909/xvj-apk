@@ -16,7 +16,7 @@ import java.io.FileWriter
 import java.io.PrintWriter
 import java.io.RandomAccessFile
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 【A-17】保活：主进程被 lmkd 收走之后，把画面自己拉回来。
@@ -206,20 +206,21 @@ class KeepAliveService : Service() {
                     val stderr = Thread {
                         try { p.errorStream.bufferedReader().forEachLine { } } catch (e: Exception) {}
                     }
+                    val exitCode = AtomicInteger(-1)
                     val waiter = Thread {
-                        try { p.waitFor() } catch (e: InterruptedException) {}
+                        try { exitCode.set(p.waitFor()) } catch (e: InterruptedException) {}
                     }
                     listOf(stdout, stderr, waiter).forEach { it.isDaemon = true; it.start() }
-                    val completed = waiter.join(10, TimeUnit.SECONDS)
+                    waiter.join(10_000)
+                    val completed = !waiter.isAlive
                     if (!completed) {
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) p.destroyForcibly()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) p.destroyForcibly()
                         else p.destroy()
                     }
-                    waiter.join(2, TimeUnit.SECONDS)
+                    waiter.join(2_000)
                     stdout.join(1000)
                     stderr.join(1000)
-                    val code = try { p.exitValue() } catch (e: IllegalThreadStateException) { -1 }
-                    completed && code == 0
+                    completed && exitCode.get() == 0
                 } catch (e: Exception) {
                     appendLog("保活：root 重启失败: ${e.message}")
                     false
