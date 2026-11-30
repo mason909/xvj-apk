@@ -359,7 +359,7 @@ class MainActivity : AppCompatActivity() {
     private var auxPanelBlackout: View? = null
 
     // ========== 特效层（DMX 通道 2~7 / PAD·云端 fx 动作）==========
-    // 层级（自下而上）：素材窗 < LOGO < 礼物 < 全关黑布/特效黑幕 < 运维文字。
+    // 层级（自下而上）：素材窗 < LOGO < 半透明色彩覆盖 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。
     // 特效只改视图/播放器状态，不落 config、不进 rev；窗口重建后按这里的账重放。
     private var fxBlackout = 0f
     private var fxStrobeHz = 0f
@@ -392,6 +392,7 @@ class MainActivity : AppCompatActivity() {
         var canvas: ShareCanvasView? = null
         var player: ExoPlayer? = null
         var watchdog: Runnable? = null
+        var file: File? = null
     }
 
     private val giftMain = GiftLayer()
@@ -648,6 +649,7 @@ class MainActivity : AppCompatActivity() {
         private const val TAG = "XVJPlayer"
         /** 窗口容器内亮度遮罩视图的 tag 标识（实时更新时定位/增删遮罩） */
         const val DIM_TAG = "xvj_dim"
+        const val GIFT_TAG = "xvj_gift"
         /**
          * 进程内当前活着的 MainActivity。系统在某些入口组合下会在同一个进程里起两个实例
          * （实例在 standard 栈时按 HOME 键会在 home 栈再起一个），两个实例各连一次 MQTT，
@@ -6134,6 +6136,7 @@ class MainActivity : AppCompatActivity() {
         appliedScenes = scenes
         appliedScenesFp = fp
         appliedPlaySettingsJson = playSettingsJson(scenes)
+        refreshGiftLayout(scenes)
         // 次序账与指纹同步落地（默认窗口那条兜底分支也要走到，否则实时更新会一直误判成结构变化）
         appliedWindowOrder = enabledWindowsSorted(scenes).map { it.first }
         // 闸门收账：这次确实建起来了，下一次冷启动重新给满等待额度
@@ -6479,7 +6482,9 @@ class MainActivity : AppCompatActivity() {
             // 布局稳定后重算截取/旋转/镜像矩阵（取景与 90°/270° 预缩放都依赖视图实际尺寸）；
             // 尺寸仍为 0 时由 applyTransformWhenReady 挂一次性布局监听补做。
             val cv = c.getChildAt(0)
-            if (cv != null) c.post { applyTransformWhenReady(cv, w) }
+            if (cv != null) c.post {
+                applyTransformWhenReady(cv, w, winId, isVideoContentType(w.optJSONObject("content") ?: JSONObject()))
+            }
         }
         // 共享解码组按全组最新几何重排画面（并集矩形 + 每扇窗自己的矩形）；主屏、副屏两块根一起
         for (fk in (shareGroups.keys + auxShareGroups.keys).toSet()) refreshShareGroup(fk)
@@ -6487,6 +6492,7 @@ class MainActivity : AppCompatActivity() {
         refreshLogoLayer(scenes)
         // 窗口几何变了，窗口正中的运维面板跟着挪
         refreshWindowStatusOverlays()
+        refreshGiftLayout(scenes)
         // 屏上现在就是这份配置了：指纹跟着走，否则下一轮素材对账收尾会白重建一次、视频重头播
         appliedScenes = scenes
         appliedScenesFp = scenesFingerprint(scenes)
@@ -6536,6 +6542,7 @@ class MainActivity : AppCompatActivity() {
         applyStatusUi()
         // 点歌窗显隐变了，逐窗网格的矩形清单也跟着变（关掉的窗不该留一块空网格）
         applyLogoGrid(scenes)
+        refreshGiftLayout(scenes)
     }
 
     /** 创建单个窗口视图并加入 flSurface */
@@ -6598,7 +6605,7 @@ class MainActivity : AppCompatActivity() {
         windowContentSigs[winId] = contentSignature(content)
         windowNames[winId] = w.optString("name", "")
         // 布局完成后应用截取/旋转/镜像（取景与矩阵中心都依赖实际视图尺寸），未就绪则等首次布局再补
-        container.post { applyTransformWhenReady(view, w) }
+        container.post { applyTransformWhenReady(view, w, winId, isVideoContentType(content)) }
         // 特效旋转/缩放叠在窗口容器上：新窗要按当前特效账补一次（窗口重建后重放）
         container.post { applyFxTransforms() }
         val cr = cropRect(w)
@@ -6764,14 +6771,24 @@ class MainActivity : AppCompatActivity() {
      * Arena 对标：窗口内容变换 = 输入截取（InputRect）+ 框内旋转 + 镜像，窗口 x/y/w/h 不变。
      * 截取只能落在真正的 TextureView 上（视频/HDMI 窗口外层还有容器 FrameLayout），故递归查找；
      * 无 TextureView 的内容（纯色占位 View）退化为 View 属性做旋转/镜像。
-     * HDMI 采集窗不走自动裁边：整帧按窗口矩形拉伸（不保比例），与素材窗同一语义。
+     * HDMI 采集窗不走自动裁边：整帧按窗口矩形拉伸（不保比例），素材窗按源比例居中裁切、不拉伸。
      * 每次调用都完整重设变换（含恒等情况），保证编辑器把截取/旋转改回默认时画面能复位。
      * @return true = 已应用；false = 目标尺寸还是 0（尚未布局），调用方需要重试（见 [applyTransformWhenReady]）
      */
-    private fun applyWindowTransform(view: View, w: JSONObject): Boolean {
+    private fun applyWindowTransform(
+        view: View,
+        w: JSONObject,
+        sourceWidth: Int = 16,
+        sourceHeight: Int = 9,
+        preserveAspect: Boolean = true
+    ): Boolean {
         val rot = w.optInt("rotation", 0)
         val flip = w.optString("flip", "none")
-        val crop = cropRect(w)
+        val crop = if (preserveAspect) {
+            val vw = (view as? TextureView)?.width ?: view.width
+            val vh = (view as? TextureView)?.height ?: view.height
+            MediaAspect.sampleRect(cropRect(w), sourceWidth, sourceHeight, vw, vh, rot)
+        } else cropRect(w)
         val tvs = if (view is TextureView) listOf(view) else findTextureViews(view)
         if (tvs.isNotEmpty()) {
             // 一个窗口框里可能套着多层视图（画面 + 亮度遮罩），变换只套在 TextureView 上；
@@ -6819,13 +6836,25 @@ class MainActivity : AppCompatActivity() {
      * 于是取景裁切、90°/270° 预缩放、镜像整条丢掉且不再补 —— 表现就是"重启后画面没裁"。
      * 监听挂在真正承载画面的 TextureView 上（找不到时退回容器本身），首次非零布局即生效。
      */
-    private fun applyTransformWhenReady(view: View, w: JSONObject) {
-        if (applyWindowTransform(view, w)) return
+    private fun applyTransformWhenReady(
+        view: View,
+        w: JSONObject,
+        winId: String,
+        preserveAspect: Boolean
+    ) {
+        val source = videoSurfaces[winId]
+        fun apply(target: View): Boolean = applyWindowTransform(
+            target, w,
+            sourceWidth = if (preserveAspect) source?.videoWidth ?: 16 else 0,
+            sourceHeight = if (preserveAspect) source?.videoHeight ?: 9 else 0,
+            preserveAspect = preserveAspect
+        )
+        if (apply(view)) return
         val watched: View = findTextureViews(view).firstOrNull() ?: view
         watched.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
             override fun onLayoutChange(v: View, left: Int, top: Int, right: Int, bottom: Int,
                                         oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int) {
-                if (applyWindowTransform(v, w)) v.removeOnLayoutChangeListener(this)
+                if (apply(v)) v.removeOnLayoutChangeListener(this)
             }
         })
     }
@@ -6966,6 +6995,7 @@ class MainActivity : AppCompatActivity() {
     private fun dismissAuxPresentation() {
         // 副屏那块 LOGO 层跟着根一起作废：解码器不放，白占一路；画布不 shutdown，GL 上下文留着也是漏
         dropLogoLayer(logoAux)
+        stopGiftOn(auxRoot, giftAux)
         auxPanelBlackout = null
         fxStrobeAux = null
         fxCurtainAux = null
@@ -7368,6 +7398,14 @@ class MainActivity : AppCompatActivity() {
         windowPlayers[winId] = player
         // 播放设置要等 playFolderInWindow 才知道播哪一格，这里先落默认值（顺序循环）
         videoSurfaces[winId] = VideoSurface(container, textureView, w, PlaySettings())
+        player.addListener(object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                val surface = videoSurfaces[winId]?.takeIf { it.texture === textureView } ?: return
+                surface.videoWidth = videoSize.width
+                surface.videoHeight = videoSize.height
+                container.post { applyTransformWhenReady(textureView, w, winId, true) }
+            }
+        })
 
         return container
     }
@@ -7622,7 +7660,9 @@ class MainActivity : AppCompatActivity() {
         val texture: TextureView,
         var winJson: JSONObject,
         var settings: PlaySettings,
-        var folderKey: String = ""
+        var folderKey: String = "",
+        var videoWidth: Int = 16,
+        var videoHeight: Int = 9
     )
 
     /**
@@ -8322,6 +8362,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyMonoEffect(view: View?, on: Boolean) {
+        if (view?.tag == GIFT_TAG) return
         if (Build.VERSION.SDK_INT < 31) return
         if (view is TextureView) {
             try {
@@ -8422,13 +8463,13 @@ class MainActivity : AppCompatActivity() {
         if (created) applyDebugUi()
     }
 
-    /** 礼物 < 纯色 < 白色频闪 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
+    /** 纯色 < 礼物 < 白色频闪 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
     private fun restackFxLayers() {
         applyFxColor()
-        giftMain.container?.bringToFront()
-        giftAux.container?.bringToFront()
         fxColorMain?.bringToFront()
         fxColorAux?.bringToFront()
+        giftMain.container?.bringToFront()
+        giftAux.container?.bringToFront()
         fxStrobeMain?.bringToFront()
         fxStrobeAux?.bringToFront()
         panelBlackout?.bringToFront()
@@ -8583,7 +8624,7 @@ class MainActivity : AppCompatActivity() {
         publishAck(cmdId, true)
     }
 
-    /** PAD 送礼：两块根各一层 luma-key 画布 + 独立解码，播完/12s 自动收层 */
+    /** PAD 送礼：每块屏一路 luma-key 解码，画布按该屏可见窗口逐扇排布；播完/12s 自动收层 */
     private fun startGift(folderKey: String, filename: String, cmdId: String) {
         if (exited) {
             publishAck(cmdId, false, "OFFLINE")
@@ -8612,7 +8653,7 @@ class MainActivity : AppCompatActivity() {
         val main = startGiftOn(flSurface, giftMain, file)
         val aux = startGiftOn(auxRoot, giftAux, file)
         if (!main && !aux) {
-            logToFile("礼物起播失败：两块屏都没有可挂的根", "WARN", "PLAYBACK", "GIFT")
+            logToFile("礼物起播失败：两块屏都没有可见的素材窗", "WARN", "PLAYBACK", "GIFT")
             publishAck(cmdId, false, "CONFLICT")
             return
         }
@@ -8621,19 +8662,102 @@ class MainActivity : AppCompatActivity() {
         publishAck(cmdId, true)
     }
 
-    private fun startGiftOn(root: FrameLayout?, layer: GiftLayer, file: File): Boolean {
+    private fun giftWindowMembers(root: FrameLayout, scenes: JSONObject?): List<ShareCanvasView.Member> {
+        val configured = scenes?.let { enabledWindowsSorted(it) } ?: emptyList()
+        val byId = configured.associate { it.first to it.second }
+        val ids = (configured.map { it.first } + windowViews.keys).distinct()
+        return ids.mapNotNull { winId ->
+            val view = windowViews[winId] ?: return@mapNotNull null
+            if (view.parent !== root || view.visibility != View.VISIBLE) return@mapNotNull null
+            val w = byId[winId] ?: videoSurfaces[winId]?.winJson ?: return@mapNotNull null
+            val content = w.optJSONObject("content") ?: JSONObject()
+            val type = content.optString("type", "").uppercase()
+            if (type.isNotEmpty() && type !in setOf("SCENE_A", "SCENE_B", "HDMI", "VIDEO")) {
+                return@mapNotNull null
+            }
+            val g = windowGeom(w)
+            val masterB = w.optDouble("_masterB", 1.0).toFloat().coerceIn(0f, 1f)
+            ShareCanvasView.Member(
+                winId = winId,
+                left = g[0],
+                top = g[1],
+                width = g[2],
+                height = g[3],
+                alpha = w.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f),
+                brightness = (w.optDouble("brightness", 1.0).toFloat() * masterB).coerceIn(0f, 1f),
+                crop = cropRect(w),
+                rotation = w.optInt("rotation", 0),
+                flip = w.optString("flip", "none")
+            )
+        }
+    }
+
+    private fun applyGiftMembers(root: FrameLayout, layer: GiftLayer, members: List<ShareCanvasView.Member>): Boolean {
+        val container = layer.container ?: return false
+        val canvas = layer.canvas ?: return false
+        if (members.isEmpty()) return false
+        var minX = members[0].left
+        var minY = members[0].top
+        var maxX = minX + members[0].width
+        var maxY = minY + members[0].height
+        for (m in members) {
+            minX = minOf(minX, m.left)
+            minY = minOf(minY, m.top)
+            maxX = maxOf(maxX, m.left + m.width)
+            maxY = maxOf(maxY, m.top + m.height)
+        }
+        val width = (maxX - minX).coerceAtLeast(1)
+        val height = (maxY - minY).coerceAtLeast(1)
+        val params = container.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(width, height).apply { gravity = Gravity.TOP or Gravity.START }
+        if (params.leftMargin != minX || params.topMargin != minY || params.width != width || params.height != height) {
+            params.leftMargin = minX
+            params.topMargin = minY
+            params.width = width
+            params.height = height
+            container.layoutParams = params
+        }
+        canvas.setMembers(members.map { it.copy(left = it.left - minX, top = it.top - minY) })
+        root.bringChildToFront(container)
+        return true
+    }
+
+    private fun refreshGiftLayout(scenes: JSONObject? = appliedScenes) {
+        resumeGiftRoots(scenes)
+        val layers = listOfNotNull(
+            flSurface?.let { it to giftMain },
+            auxRoot?.let { it to giftAux }
+        )
+        for ((root, layer) in layers) {
+            if (layer.player == null) continue
+            val members = giftWindowMembers(root, scenes)
+            if (members.isEmpty()) stopGiftOn(root, layer) else applyGiftMembers(root, layer, members)
+        }
+        if (giftMain.player != null || giftAux.player != null) restackFxLayers()
+    }
+
+    private fun resumeGiftRoots(scenes: JSONObject? = appliedScenes) {
+        val file = giftMain.file ?: giftAux.file ?: return
+        if (giftMain.player == null) startGiftOn(flSurface, giftMain, file, scenes)
+        if (giftAux.player == null) startGiftOn(auxRoot, giftAux, file, scenes)
+    }
+
+    private fun startGiftOn(
+        root: FrameLayout?,
+        layer: GiftLayer,
+        file: File,
+        scenes: JSONObject? = appliedScenes
+    ): Boolean {
         if (root == null || root.width <= 0 || root.height <= 0) return false
+        val members = giftWindowMembers(root, scenes)
+        if (members.isEmpty()) return false
         val canvas = ShareCanvasView(this, lumaKey = true)
-        val container = FrameLayout(this)
+        val container = FrameLayout(this).apply { tag = GIFT_TAG }
         container.addView(canvas, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        root.addView(container, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        canvas.setMembers(listOf(ShareCanvasView.Member(
-            winId = "gift", left = 0, top = 0, width = root.width, height = root.height,
-            alpha = 1f, brightness = 1f, crop = floatArrayOf(0f, 0f, 1f, 1f),
-            rotation = 0, flip = "none"
-        )))
+        root.addView(container, FrameLayout.LayoutParams(1, 1).apply {
+            gravity = Gravity.TOP or Gravity.START
+        })
         val player = buildExoPlayer().apply {
             repeatMode = Player.REPEAT_MODE_OFF
             volume = 0f
@@ -8654,11 +8778,13 @@ class MainActivity : AppCompatActivity() {
                 stopGiftOn(root, layer)
             }
         })
-        player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
-        player.prepare()
         layer.container = container
         layer.canvas = canvas
         layer.player = player
+        layer.file = file
+        applyGiftMembers(root, layer, members)
+        player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        player.prepare()
         layer.watchdog = Runnable { stopGiftOn(root, layer) }.also { mqttHandler.postDelayed(it, GIFT_MAX_MS) }
         restackFxLayers()
         return true
@@ -8671,7 +8797,8 @@ class MainActivity : AppCompatActivity() {
         layer.player = null
         layer.canvas?.shutdown()
         layer.canvas = null
-        layer.container?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        layer.file = null
+        layer.container?.let { ((it.parent as? ViewGroup) ?: root)?.removeView(it) }
         layer.container = null
     }
 

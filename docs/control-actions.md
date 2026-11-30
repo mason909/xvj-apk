@@ -47,7 +47,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | action | 参数 | 落点 | 备注 |
 | --- | --- | --- | --- |
 | `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` main/second | 优先在目标屏找在播这一格的窗口（共享组取基准）换成单只素材 | 只换 playlist，不开第二路解码；目标屏无素材窗时落到另一块有素材窗的屏；切格/重建/墙板照常恢复轮播 |
-| `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一层 luma-key 画布 + 独立解码 | 播完或 12s 自动收层；墙板全关中回 `BUSY` |
+| `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一路 luma-key 解码，按该屏可见的 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成 | 隐藏或禁用窗不出礼物；播完或 12s 自动收层；墙板全关中回 `BUSY` |
 | `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |
 | `pause_all` | — | 所有窗口播放器 `playWhenReady = false` | 无播放器回 `OFFLINE` |
@@ -66,7 +66,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | SPEED | 0.25..2.0 | 1 |
 | COLOR | 整数 0..6：0 原色、1 全红、2 冰蓝、3 黑白、4 全绿、5 玫红、6 金色 | 0 |
 
-COLOR 的 1/2/4/5/6 是 **50% 透明着色覆盖**，整屏（主屏与副屏）一起着色并保持，素材纹理与明暗仍可见；3 只把素材 TextureView 去色、保留明暗，黑幕和运维文字不变。0 撤掉覆盖与去色。Android 12 以下黑白回 `CONFLICT`。
+COLOR 的 1/2/4/5/6 是 **50% 透明着色覆盖**，整屏（主屏与副屏）一起着色并保持，素材纹理与明暗仍可见；3 只把素材 TextureView 去色、保留明暗，黑幕和运维文字不变。0 撤掉覆盖与去色。Android 12 以下黑白回 `CONFLICT`。礼物不参与 COLOR 着色或 MONO 去色。
 
 未实现（本期不给入口）：`switch_scene`（设备侧没有运行时切幕入口）、任何配置写入（apply_material 不写 config/rev）。
 
@@ -74,7 +74,8 @@ COLOR 的 1/2/4/5/6 是 **50% 透明着色覆盖**，整屏（主屏与副屏）
 
 - **单一落点**：特效只经 `FxController`（`app/src/main/java/com/xvj/app/FxController.kt`），DMX 通道 2..7 与 PAD 的 `fx` 共用它；COLOR 不占 DMX 通道，只接受 REMOTE，不存在第二份实现。
 - **双屏形态**：当前为异显双路，主屏 3840×2160，副屏通过 `Presentation` 独立输出 1920×1080；不是切片克隆。
-- **层级**（自下而上）：素材窗 < LOGO < 礼物 < 半透明色彩覆盖 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。礼物、色彩、频闪与黑幕都是运行期加进主副两块根，收层/重建后按账重排（`restackFxLayers`）。
+- **层级**（自下而上）：素材窗 < LOGO < 半透明色彩覆盖 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。礼物、色彩、频闪与黑幕都是运行期加进主副两块根，收层/重建后按账重排（`restackFxLayers`）。
+- **礼物逐窗合成**：每块屏只保留一路礼物解码，成员取该屏当前可见的 A/B/HDMI 素材窗，复用 `windowGeom`、`cropRect`、透明度、亮度与旋转/镜像；隐藏窗、禁用窗和其他屏的窗口不参与。窗口更新/重建、点歌窗显隐和副屏热插拔都会重算成员。普通素材与礼物共用比例采样，16:9 源按窗口比例居中裁切、不拉伸。
 - **黑幕合成**：黑色幕布有效 alpha = max(墙板全关 ? 1 : 0, 特效黑场)；频闪是独立白色覆盖层，50% 占空白/黑交替并位于黑色幕布之下。黑场压暗亮帧，墙板全关期间不闪白（全关始终盖得住）。
 - **旋转/缩放**：作用在窗口容器（配置的裁剪/旋转/镜像是 TextureView 内部的另一层），绕窗口中心；窗口重建后按覆盖表重放。
 - **LOOP / 速度**：改播放器参数，换清单/重建后由 `playFolderInWindow` 重新落一次；LOOP 释放后回 `loopPlay ? ALL : OFF`。这两项仍可由 DMX 使用，但 PAD 已移除对应按钮。
@@ -102,8 +103,9 @@ COLOR 的 1/2/4/5/6 是 **50% 透明着色覆盖**，整屏（主屏与副屏）
 3. 停注 3s → 全部特效回基线、格子不动、日志一条 `DMX LOST`；
 4. 持特效时切幕/重建 → 旋转缩放与黑幕仍在（覆盖表重放）；
 5. `apply_material` 点 A30 某只 → 目标屏换单只；墙板切格后恢复正常轮播；
-6. `gift_play` → 两屏都出礼物层，播完自动收；全关期间送礼回 `BUSY`；
+6. `gift_play` → 主副屏可见的 A/B/HDMI 素材窗同位置出礼物，播完自动收；隐藏/禁用窗不出礼物；全关期间送礼回 `BUSY`；
 7. 断网 2s 后点按 → 云端 503/超时，现场画面不动。
 8. 六色逐个点击：主副屏同时变色且保持；切格、重建、送礼后颜色仍在；五个彩色块不露素材灰度。
 9. 黑白：主副屏素材只去色、明暗仍在，黑幕与 debug 文字不变；原色撤销。
 10. 黑场钢琴键：按下全黑，松手恢复此前保持的色彩；取消触摸也会释放；DMX 持有黑场时 PAD 回 `BUSY`。
+11. 礼物：A/B/HDMI 窗与礼物几何、crop、旋转一致；隐藏点歌窗或禁用窗后礼物同步消失；16:9 源进方形窗只裁左右、不拉伸；切格/重建/送礼后礼物仍在色彩层上方且不受 COLOR/MONO 影响，白色频闪和黑幕仍压住礼物。

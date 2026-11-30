@@ -74,6 +74,12 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
     @Volatile
     private var decoderTexture: SurfaceTexture? = null
 
+    @Volatile
+    private var decoderWidth = 16
+
+    @Volatile
+    private var decoderHeight = 9
+
     /** GL 线程建好之后由主线程读；null = 画布还没拿到过 TextureView 的 st，也就还没有解码端 */
     @Volatile
     var decoderSurface: Surface? = null
@@ -143,7 +149,11 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
 
     /** 主线程：解码分辨率到位后告诉离屏纹理，MediaCodec 按它分配输出缓冲 */
     fun setDecoderSize(width: Int, height: Int) {
-        if (width > 0 && height > 0) decoderTexture?.setDefaultBufferSize(width, height)
+        if (width <= 0 || height <= 0) return
+        decoderWidth = width
+        decoderHeight = height
+        decoderTexture?.setDefaultBufferSize(width, height)
+        glHandler?.post(drawTick)
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
@@ -300,6 +310,7 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
         // 这块离屏纹理构造函数就要一个当前上下文里的纹理名，所以解码端只能生在 GL 线程；
         // 生在这里、死在 shutdown，中间不随承载 st 的生灭搬家（不用 attach/detach 换来换去）
         val dec = SurfaceTexture(oesTexture)
+        dec.setDefaultBufferSize(decoderWidth, decoderHeight)
         decoderTexture = dec
         prepared = true
         // 帧通知直接在 GL 线程落地（API 26 起才有带 Handler 的重载）；24/25 退回旧签名，
@@ -401,9 +412,12 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
      */
     private fun cornerUv(m: Member): FloatArray {
         val corners = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
+        val crop = MediaAspect.sampleRect(
+            m.crop, decoderWidth, decoderHeight, m.width, m.height, m.rotation
+        )
         val cm = Matrix()
-        cm.setTranslate(-m.crop[0], -m.crop[1])
-        cm.postScale(1f / m.crop[2], 1f / m.crop[3])
+        cm.setTranslate(-crop[0], -crop[1])
+        cm.postScale(1f / crop[2], 1f / crop[3])
         cm.postRotate(m.rotation.toFloat(), 0.5f, 0.5f)
         if (m.flip == "h") cm.postScale(-1f, 1f, 0.5f, 0.5f)
         if (m.flip == "v") cm.postScale(1f, -1f, 0.5f, 0.5f)
@@ -538,5 +552,31 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
                 gl_FragColor = vec4(c.rgb * vParam.y * a, a);
             }
         """
+    }
+}
+
+internal object MediaAspect {
+    fun sampleRect(
+        crop: FloatArray,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        outputWidth: Int,
+        outputHeight: Int,
+        rotation: Int
+    ): FloatArray {
+        val sw = sourceWidth.coerceAtLeast(1).toFloat()
+        val sh = sourceHeight.coerceAtLeast(1).toFloat()
+        val ow = outputWidth.coerceAtLeast(1).toFloat()
+        val oh = outputHeight.coerceAtLeast(1).toFloat()
+        val turn = ((rotation % 360) + 360) % 360
+        val outputAspect = if (turn == 90 || turn == 270) oh / ow else ow / oh
+        val cropAspect = crop[2] * sw / (crop[3] * sh)
+        return if (cropAspect > outputAspect) {
+            val width = crop[3] * sh * outputAspect / sw
+            floatArrayOf(crop[0] + (crop[2] - width) / 2f, crop[1], width, crop[3])
+        } else {
+            val height = crop[2] * sw / outputAspect / sh
+            floatArrayOf(crop[0], crop[1] + (crop[3] - height) / 2f, crop[2], height)
+        }
     }
 }
