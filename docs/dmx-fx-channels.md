@@ -57,7 +57,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | 循环 | 特效 LOOP 持有 ⇒ `REPEAT_MODE_ONE`；释放后回 `loopPlay ? ALL : OFF`（config `loop`） |
 | 旋转/缩放 | 配置变换（crop→scale→rotate→flip）之后再叠特效矩阵，绕窗口中心；窗口重建后按覆盖表重放 |
 | 作用域 | 特效作用于**该机所有素材窗**（两块屏），不受格子 `play_settings.dmx` 闸限制 —— 那个闸管的是"这格允许被切"，不是特效能到哪 |
-| PAD 色彩 | COLOR 不占 DMX 通道；1/2/4/5/6 为 50% 透明着色覆盖并保留素材明暗，3 为 TextureView 去色，0 回原色；主副屏同步，窗口重建后重放 |
+| PAD 色彩 | COLOR 不占 DMX 通道；1/2/4/5/6 为素材与 LOGO 先去色、再按目标色线性加深，3 为 TextureView 去色，0 回原色；主副屏同步，窗口重建后重放 |
 
 ## 5. 设备侧接口（唯一落点）
 

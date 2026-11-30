@@ -359,7 +359,7 @@ class MainActivity : AppCompatActivity() {
     private var auxPanelBlackout: View? = null
 
     // ========== 特效层（DMX 通道 2~7 / PAD·云端 fx 动作）==========
-    // 层级（自下而上）：素材窗 < LOGO < 半透明色彩覆盖 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。
+    // 层级（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。
     // 特效只改视图/播放器状态，不落 config、不进 rev；窗口重建后按这里的账重放。
     private var fxBlackout = 0f
     private var fxStrobeHz = 0f
@@ -8344,17 +8344,17 @@ class MainActivity : AppCompatActivity() {
     // 实现口径见 docs/dmx-fx-channels.md：黑幕/频闪调 alpha，旋转缩放改窗口容器变换，
     // LOOP/速度改播放器参数；PAD 色彩保持与窗口重建后由 onWindowsRebuilt 重放。全部只在主线程。
 
-    /** 五色用 50% 透明着色层保留素材明暗；黑白只对 TextureView 去色，运维文字与黑幕不跟着变色。 */
+    /** 五色先去色再线性加深为单色明暗；黑白只去色，运维文字与黑幕不跟着变色。 */
     private fun applyFxColor() {
         val mono = fxColorCode == FxColor.MONO.code
         applyMonoEffect(flSurface, mono)
         applyMonoEffect(auxRoot, mono)
         val argb = when (fxColorCode) {
-            FxColor.RED.code -> Color.argb(128, 255, 45, 45)
-            FxColor.ICE_BLUE.code -> Color.argb(128, 121, 220, 255)
-            FxColor.GREEN.code -> Color.argb(128, 25, 230, 107)
-            FxColor.MAGENTA.code -> Color.argb(128, 255, 63, 164)
-            FxColor.GOLD.code -> Color.argb(128, 255, 208, 46)
+            FxColor.RED.code -> Color.argb(255, 255, 45, 45)
+            FxColor.ICE_BLUE.code -> Color.argb(255, 121, 220, 255)
+            FxColor.GREEN.code -> Color.argb(255, 25, 230, 107)
+            FxColor.MAGENTA.code -> Color.argb(255, 255, 63, 164)
+            FxColor.GOLD.code -> Color.argb(255, 255, 208, 46)
             else -> 0
         }
         applyFxColorLayer(flSurface, true, argb)
@@ -8388,20 +8388,50 @@ class MainActivity : AppCompatActivity() {
     private fun applyFxColorLayer(root: FrameLayout?, isMain: Boolean, argb: Int) {
         if (root == null) return
         val cur = if (isMain) fxColorMain else fxColorAux
-        if (argb == 0) {
-            if (cur != null) {
-                root.removeView(cur)
-                if (isMain) fxColorMain = null else fxColorAux = null
-            }
+        cur?.let {
+            root.removeView(it)
+            if (isMain) fxColorMain = null else fxColorAux = null
+        }
+        val logo = if (isMain) logoMain else logoAux
+        val targets = windowViews.values.filter { it.parent === root } + listOfNotNull(logo.canvas)
+        if (Build.VERSION.SDK_INT >= 31) {
+            for (view in targets) applyLinearBurnEffect(view, argb)
             return
         }
-        val v = cur ?: View(this).apply {
+        if (argb == 0) return
+        val v = View(this).apply {
             isClickable = false
             root.addView(this, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         v.setBackgroundColor(argb)
         if (isMain) fxColorMain = v else fxColorAux = v
+    }
+
+    /** 灰度 L 与目标色 C 做 max(0, L+C-1)，只作用于素材窗和 LOGO，不染礼物/频闪/黑幕/运维层。 */
+    private fun applyLinearBurnEffect(view: View, argb: Int) {
+        try {
+            val effectClass = Class.forName("android.graphics.RenderEffect")
+            val effect = if (argb == 0) null else {
+                val r = Color.red(argb) / 255f
+                val g = Color.green(argb) / 255f
+                val b = Color.blue(argb) / 255f
+                val matrix = ColorMatrix(floatArrayOf(
+                    0.2126f, 0.7152f, 0.0722f, 0f, r - 1f,
+                    0.2126f, 0.7152f, 0.0722f, 0f, g - 1f,
+                    0.2126f, 0.7152f, 0.0722f, 0f, b - 1f,
+                    0f, 0f, 0f, 1f, 0f
+                ))
+                effectClass.getMethod("createColorMatrixEffect", ColorMatrix::class.java)
+                    .invoke(null, matrix)
+            }
+            View::class.java.getMethod("setRenderEffect", effectClass).invoke(view, effect)
+        } catch (e: ReflectiveOperationException) {
+            if (!monoEffectWarned) {
+                monoEffectWarned = true
+                logToFile("色彩特效不可用", "WARN", "FX", "CONFLICT")
+            }
+        }
     }
 
     /** 黑场与白色频闪分层合成：黑色层压住白色亮帧，墙板全关则始终全黑 */

@@ -107,12 +107,44 @@ test('层级保持白色频闪在黑色幕布之下', () => {
   assert.match(method('applyFxCurtain'), /v\.bringToFront\(\)/);
 });
 
-test('五色覆盖均为 50% 透明，素材纹理与明暗仍可见', () => {
+test('五色先灰度化再线性加深，Android 12 起直接染素材与 LOGO', () => {
   const color = method('applyFxColor');
   const layers = [...color.matchAll(/FxColor\.(RED|ICE_BLUE|GREEN|MAGENTA|GOLD)\.code -> Color\.argb\((\d+), (\d+), (\d+), (\d+)\)/g)];
   assert.deepEqual(layers.map(layer => layer[1]), ['RED', 'ICE_BLUE', 'GREEN', 'MAGENTA', 'GOLD']);
-  assert.ok(layers.every(layer => Number(layer[2]) === 128));
-  assert.doesNotMatch(color, /Color\.rgb\(/);
+  assert.ok(layers.every(layer => Number(layer[2]) === 255));
+  const burn = method('applyLinearBurnEffect');
+  const matrix = burn.match(/val matrix = ColorMatrix\(floatArrayOf\(([\s\S]*?)\)\)/);
+  assert.ok(matrix);
+  const coefficients = [...matrix[1].matchAll(/(\d+\.\d+)f/g)].map(match => Number(match[1]));
+  assert.deepEqual(coefficients, [0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722]);
+  assert.match(burn, /0f, r - 1f,/);
+  assert.match(burn, /0f, g - 1f,/);
+  assert.match(burn, /0f, b - 1f,/);
+  const targets = method('applyFxColorLayer');
+  assert.match(targets, /windowViews\.values\.filter \{ it\.parent === root \} \+ listOfNotNull\(logo\.canvas\)/);
+  assert.match(targets, /Build\.VERSION\.SDK_INT >= 31\) \{\s*for \(view in targets\) applyLinearBurnEffect\(view, argb\)/);
+});
+
+test('线性加深白色高光呈目标色、黑位保持黑、红色素材不残留原色', () => {
+  const color = method('applyFxColor');
+  const red = Number(/FxColor\.RED\.code -> Color\.argb\(255, (\d+), (\d+), (\d+)\)/.exec(color)[1]);
+  const green = Number(/FxColor\.RED\.code -> Color\.argb\(255, \d+, (\d+),/.exec(color)[1]);
+  const blue = Number(/FxColor\.RED\.code -> Color\.argb\(255, \d+, \d+, (\d+)\)/.exec(color)[1]);
+  const tint = [red / 255, green / 255, blue / 255];
+  const burn = (source, target) => source.map((channel, index) =>
+    Math.max(0, 0.2126 * source[0] + 0.7152 * source[1] + 0.0722 * source[2] + target[index] - 1));
+  assert.deepEqual(burn([0, 0, 0], tint), [0, 0, 0]);
+  assert.ok(burn([1, 1, 1], tint).every((channel, index) => Math.abs(channel - tint[index]) < 1e-12));
+  const tinted = burn([0.2, 0.8, 0.4], tint);
+  assert.ok(tinted[0] > 0 && tinted[1] === 0 && tinted[2] === 0);
+});
+
+test('Android 12 以下才保留整屏纯色回退，原色清除效果', () => {
+  const layers = method('applyFxColorLayer');
+  assert.match(layers, /if \(Build\.VERSION\.SDK_INT >= 31\)[\s\S]*?return\s*\}\s*if \(argb == 0\) return/);
+  assert.match(layers, /v\.setBackgroundColor\(argb\)/);
+  assert.match(method('applyLinearBurnEffect'), /if \(argb == 0\) null else/);
+  assert.match(method('restackFxLayers'), /fxColorMain\?\.bringToFront\(\)\s*fxColorAux\?\.bringToFront\(\)\s*giftMain\.container\?\.bringToFront\(\)/);
 });
 
 test('原色与黑白不生成彩色覆盖，黑白仍只对素材去色', () => {
