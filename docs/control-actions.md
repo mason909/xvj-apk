@@ -46,7 +46,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 | action | 参数 | 落点 | 备注 |
 | --- | --- | --- | --- |
-| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` main/second | 目标屏上在播这一格的窗口（共享组取基准）换成单只素材 | 只换 playlist，不开第二路解码；切格/重建/墙板照常恢复轮播 |
+| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` main/second | 优先在目标屏找在播这一格的窗口（共享组取基准）换成单只素材 | 只换 playlist，不开第二路解码；目标屏无素材窗时落到另一块有素材窗的屏；切格/重建/墙板照常恢复轮播 |
 | `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一层 luma-key 画布 + 独立解码 | 播完或 12s 自动收层；墙板全关中回 `BUSY` |
 | `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |

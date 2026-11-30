@@ -8543,24 +8543,34 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        val root: ViewGroup? = if (target == "second") auxRoot else flSurface
-        if (root == null) {
-            logToFile("素材点播拒绝：目标屏${if (target == "second") "副屏" else "主屏"}不在", "WARN", "PLAYBACK", "MATERIAL")
+        val preferred: ViewGroup? = if (target == "second") auxRoot else flSurface
+        val alternate: ViewGroup? = if (target == "second") flSurface else auxRoot
+        val roots = listOfNotNull(preferred, alternate).distinct()
+        if (roots.isEmpty()) {
+            logToFile("素材点播拒绝：主副屏都不在", "WARN", "PLAYBACK", "MATERIAL")
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        val onFolder = videoSurfaces.entries
-            .filter { it.value.folderKey == folderKey && rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
-            .map { it.key }.sorted()
-        val winId = onFolder.firstOrNull { winShareGroup[it]?.leaderId == it } ?: onFolder.firstOrNull()
-            ?: videoSurfaces.entries
-                .filter { rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
-                .map { it.key }.sorted().firstOrNull()
+        // 房间可能只在一块屏放素材窗；所选屏无窗时落到另一块，避免 PAD 默认主屏在异显布局下必然被拒。
+        val winId = roots.firstNotNullOfOrNull { root ->
+            val onFolder = videoSurfaces.entries
+                .filter { it.value.folderKey == folderKey && rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
+                .map { it.key }.sorted()
+            onFolder.firstOrNull { winShareGroup[it]?.leaderId == it } ?: onFolder.firstOrNull()
+                ?: videoSurfaces.entries
+                    .filter { rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
+                    .map { it.key }.sorted().firstOrNull()
+        }
         val player = winId?.let { windowPlayers[it] }
         if (winId == null || player == null) {
-            logToFile("素材点播拒绝：目标屏没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
+            logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
             publishAck(cmdId, false, "CONFLICT")
             return
+        }
+        val actualRoot = rootOfWinView(winId)
+        val screen = if (actualRoot === flSurface) "主屏" else "副屏"
+        if (actualRoot !== preferred) {
+            logToFile("素材点播：所选屏没有素材窗，改落${screen}", "INFO", "PLAYBACK", "MATERIAL")
         }
         // 单只素材用 OFF/ONE 才能"播完停住/循环"；墙上切格会把 playlist 整套换掉，自然退出点播
         player.repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
@@ -8568,7 +8578,7 @@ class MainActivity : AppCompatActivity() {
         player.setPlaybackSpeed(fxSpeedRate)
         player.prepare()
         player.playWhenReady = true
-        logToFile("素材点播：$folderKey/$filename → 窗口 $winId（${if (target == "second") "副屏" else "主屏"}）",
+        logToFile("素材点播：$folderKey/$filename → 窗口 $winId（$screen）",
             "INFO", "PLAYBACK", "MATERIAL")
         publishAck(cmdId, true)
     }
