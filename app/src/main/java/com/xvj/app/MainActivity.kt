@@ -8304,17 +8304,17 @@ class MainActivity : AppCompatActivity() {
     // 实现口径见 docs/dmx-fx-channels.md：黑幕/频闪调 alpha，旋转缩放改窗口容器变换，
     // LOOP/速度改播放器参数；PAD 色彩保持与窗口重建后由 onWindowsRebuilt 重放。全部只在主线程。
 
-    /** 纯色用不透明覆盖层；黑白只对 TextureView 去色，运维文字与黑幕不跟着变色。 */
+    /** 五色用 50% 透明着色层保留素材明暗；黑白只对 TextureView 去色，运维文字与黑幕不跟着变色。 */
     private fun applyFxColor() {
         val mono = fxColorCode == FxColor.MONO.code
         applyMonoEffect(flSurface, mono)
         applyMonoEffect(auxRoot, mono)
         val argb = when (fxColorCode) {
-            FxColor.RED.code -> Color.rgb(255, 45, 45)
-            FxColor.ICE_BLUE.code -> Color.rgb(121, 220, 255)
-            FxColor.GREEN.code -> Color.rgb(25, 230, 107)
-            FxColor.MAGENTA.code -> Color.rgb(255, 63, 164)
-            FxColor.GOLD.code -> Color.rgb(255, 208, 46)
+            FxColor.RED.code -> Color.argb(128, 255, 45, 45)
+            FxColor.ICE_BLUE.code -> Color.argb(128, 121, 220, 255)
+            FxColor.GREEN.code -> Color.argb(128, 25, 230, 107)
+            FxColor.MAGENTA.code -> Color.argb(128, 255, 63, 164)
+            FxColor.GOLD.code -> Color.argb(128, 255, 208, 46)
             else -> 0
         }
         applyFxColorLayer(flSurface, true, argb)

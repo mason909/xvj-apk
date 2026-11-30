@@ -72,7 +72,7 @@ xvj-apk/
 - 窗口编辑、输出基准、主副屏异显（`Presentation`）、LOGO 叠加与礼物叠播。
 - 485 墙板学习/跟随、DMX512 切格与 CH2~7 特效。
 - PAD/云端受控动作：换素材、送礼、特效、暂停/恢复、全关；`cmd_id` 去重与 ack 回执。
-- 六色保持：五个不透明纯色覆盖；黑白仅对 TextureView 去色，保留明暗。
+- 六色保持：五个 50% 透明着色覆盖并保留素材明暗；黑白仅对 TextureView 去色。
 - HDMI IN 采集（依赖 CX3588 相机 HAL 与 `CAMERA` 权限）。
 
 完整契约见 [docs/control-actions.md](docs/control-actions.md) 与 [docs/dmx-fx-channels.md](docs/dmx-fx-channels.md)。

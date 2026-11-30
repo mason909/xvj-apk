@@ -10,7 +10,7 @@ import android.os.SystemClock
  */
 enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR }
 
-/** PAD 色彩控制面固定线序；0 = 原色，3 = 保留明暗的黑白，其余为不透明纯色。 */
+/** PAD 色彩控制面固定线序；0 = 原色，3 = 保留明暗的黑白，其余为 50% 透明着色。 */
 enum class FxColor(val code: Int) {
     RED(1), ICE_BLUE(2), MONO(3), GREEN(4), MAGENTA(5), GOLD(6)
 }

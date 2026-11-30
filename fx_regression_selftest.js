@@ -107,4 +107,21 @@ test('层级保持白色频闪在黑色幕布之下', () => {
   assert.match(method('applyFxCurtain'), /v\.bringToFront\(\)/);
 });
 
+test('五色覆盖均为 50% 透明，素材纹理与明暗仍可见', () => {
+  const color = method('applyFxColor');
+  const layers = [...color.matchAll(/FxColor\.(RED|ICE_BLUE|GREEN|MAGENTA|GOLD)\.code -> Color\.argb\((\d+), (\d+), (\d+), (\d+)\)/g)];
+  assert.deepEqual(layers.map(layer => layer[1]), ['RED', 'ICE_BLUE', 'GREEN', 'MAGENTA', 'GOLD']);
+  assert.ok(layers.every(layer => Number(layer[2]) === 128));
+  assert.doesNotMatch(color, /Color\.rgb\(/);
+});
+
+test('原色与黑白不生成彩色覆盖，黑白仍只对素材去色', () => {
+  const color = method('applyFxColor');
+  assert.match(color, /val mono = fxColorCode == FxColor\.MONO\.code/);
+  assert.match(color, /applyMonoEffect\(flSurface, mono\)/);
+  assert.match(color, /applyMonoEffect\(auxRoot, mono\)/);
+  assert.doesNotMatch(color, /FxColor\.(?:ORIGINAL|MONO)\.code ->/);
+  assert.match(color, /else -> 0/);
+});
+
 console.log(`fx regression selftest: ${checks} checks passed`);
