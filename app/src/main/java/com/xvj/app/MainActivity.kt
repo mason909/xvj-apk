@@ -375,6 +375,8 @@ class MainActivity : AppCompatActivity() {
     private var fxAngleDeg = 0f
     /** 频闪 50% 占空的一半相位 */
     private var fxStrobeOn = false
+    private var fxStrobeMain: View? = null
+    private var fxStrobeAux: View? = null
     private var fxCurtainMain: View? = null
     private var fxCurtainAux: View? = null
     private var fxStrobeTick: Runnable? = null
@@ -6965,6 +6967,7 @@ class MainActivity : AppCompatActivity() {
         // 副屏那块 LOGO 层跟着根一起作废：解码器不放，白占一路；画布不 shutdown，GL 上下文留着也是漏
         dropLogoLayer(logoAux)
         auxPanelBlackout = null
+        fxStrobeAux = null
         fxCurtainAux = null
         fxColorAux = null
         auxRoot = null
@@ -8360,12 +8363,38 @@ class MainActivity : AppCompatActivity() {
         if (isMain) fxColorMain = v else fxColorAux = v
     }
 
-    /** 黑幕有效 alpha = max(墙板全关, 特效黑场)；频闪再按 50% 占空压到 1/0 */
+    /** 黑场与白色频闪分层合成：黑色层压住白色亮帧，墙板全关则始终全黑 */
     private fun updateFxCurtains() {
         val base = maxOf(if (panelBlackoutOn) 1f else 0f, fxBlackout)
-        val shown = base * if (fxStrobeHz > 0f && !panelBlackoutOn) (if (fxStrobeOn) 1f else 0f) else 1f
-        applyFxCurtain(flSurface, true, shown)
-        applyFxCurtain(auxRoot, false, shown)
+        val flash = if (fxStrobeHz > 0f && !panelBlackoutOn && fxStrobeOn) 1f else 0f
+        // 白色层必须先入场，随后黑色层置顶，避免亮帧盖住黑场
+        applyFxStrobe(flSurface, true, flash)
+        applyFxStrobe(auxRoot, false, flash)
+        applyFxCurtain(flSurface, true, base)
+        applyFxCurtain(auxRoot, false, base)
+    }
+
+    private fun applyFxStrobe(root: FrameLayout?, isMain: Boolean, alpha: Float) {
+        if (root == null) return
+        val cur = if (isMain) fxStrobeMain else fxStrobeAux
+        if (alpha <= 0.001f && fxStrobeHz <= 0f) {
+            if (cur != null) {
+                (cur.parent as? ViewGroup)?.removeView(cur)
+                if (isMain) fxStrobeMain = null else fxStrobeAux = null
+            }
+            return
+        }
+        val created = cur == null
+        val v = cur ?: View(this).apply {
+            setBackgroundColor(Color.WHITE)
+            isClickable = false
+            root.addView(this, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        if (isMain) fxStrobeMain = v else fxStrobeAux = v
+        v.alpha = alpha
+        v.bringToFront()
+        if (created) applyDebugUi()
     }
 
     private fun applyFxCurtain(root: FrameLayout?, isMain: Boolean, alpha: Float) {
@@ -8393,13 +8422,15 @@ class MainActivity : AppCompatActivity() {
         if (created) applyDebugUi()
     }
 
-    /** 礼物 < 纯色 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
+    /** 礼物 < 纯色 < 白色频闪 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
     private fun restackFxLayers() {
         applyFxColor()
         giftMain.container?.bringToFront()
         giftAux.container?.bringToFront()
         fxColorMain?.bringToFront()
         fxColorAux?.bringToFront()
+        fxStrobeMain?.bringToFront()
+        fxStrobeAux?.bringToFront()
         panelBlackout?.bringToFront()
         auxPanelBlackout?.bringToFront()
         fxCurtainMain?.bringToFront()
