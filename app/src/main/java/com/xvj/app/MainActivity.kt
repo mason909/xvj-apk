@@ -78,7 +78,7 @@
  * 测试背景浮层（window_testcard）：
  *   - 写入只经 setWindowTestcard()，来源同上（window_testcard 字段 / set_window_testcard 指令），
  *     与窗口名同开同关：管理台打开「窗口配置」时一起置 true，关掉一起置 false
- *   - true 时每扇在播窗口拉伸铺满测试卡（随窗口矩形变形，不保比例），画在名字/状态面板下面：
+ *   - true 时每扇在播窗口按取景区拉伸铺满测试卡（取景外不显示，窗口框内不保比例），画在名字/状态面板下面：
  *     点歌窗用网格卡 testcard_hdmi.png（对角线+十字中线对几何），其余窗用彩条卡 testcard.jpg —— 改窗口时每扇窗
  *     的框子和内容一目了然；关掉后图卡撤走，原素材继续播（不重建播放器、视频不中断）
  *   - 与 window_names 一样不进 debug 闸门、不进 rev；SharedPreferences 持久化
@@ -549,6 +549,8 @@ class MainActivity : AppCompatActivity() {
     private val windowStatusOverlays = HashMap<String, WindowStatusOverlay>()
     /** windowId -> 窗口名（配置里的 name）。window_names 浮层开着时显示在窗口正中，建窗/轻量更新时刷新 */
     private val windowNames = HashMap<String, String>()
+    /** windowId -> 浮层图卡当前窗口配置。测试图卡不是 TextureView，需留一份 crop/旋转/镜像给 ImageView 矩阵 */
+    private val windowConfigForOverlay = HashMap<String, JSONObject>()
 
     // ==============================
     private var mqttClient: MqttClient? = null
@@ -1368,6 +1370,9 @@ class MainActivity : AppCompatActivity() {
                 if (ov.card.drawable == null) {
                     (if (kind == "HDMI") hdmiCardBitmap() else testCardBitmap())?.let { ov.card.setImageBitmap(it) }
                 }
+                overlayGeomOf(winId)?.let { g ->
+                    applyImageViewCrop(ov.card, g[2], g[3], windowConfigForOverlay[winId])
+                }
             }
             ov.card.visibility = if (showCard) View.VISIBLE else View.GONE
             if (!show) continue
@@ -1515,7 +1520,7 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
             isFocusable = false
         }
-        /** 测试背景图卡（window_testcard 浮层）：拉伸铺满整块 holder（随窗口矩形变形），垫在名字/状态面板下面 */
+        /** 测试背景图卡（window_testcard 浮层）：按取景区裁切并拉伸铺满窗口，垫在名字/状态面板下面 */
         val card = ImageView(this@MainActivity).apply {
             scaleType = ImageView.ScaleType.FIT_XY
             setBackgroundColor(Color.BLACK)
@@ -5996,6 +6001,7 @@ class MainActivity : AppCompatActivity() {
         windowViews.clear()
         windowContentSigs.clear()
         windowNames.clear()
+        windowConfigForOverlay.clear()
 
         // 低内存自愈（拆窗后、建窗前）：每轮全量重建都会在 codec2/rkvdec 侧留下内核 dma-buf 且不归还，
         // 连续改结构能把 4GB 的板子从 1GB 可用一路顶到 100MB 级，再往下就是 adbd 只握手不响应的死机。
@@ -6466,6 +6472,7 @@ class MainActivity : AppCompatActivity() {
             // 组级重排放到循环后面做一次 —— 并集矩形要按全组最新的几何算，逐扇改会改出一半新一半旧
             videoSurfaces[winId]?.winJson = w
             windowNames[winId] = w.optString("name", "")
+            windowConfigForOverlay[winId] = w
             if (winShareGroup.containsKey(winId)) continue
             val c = windowViews[winId] as? FrameLayout ?: continue
 
@@ -6626,6 +6633,7 @@ class MainActivity : AppCompatActivity() {
         windowViews[winId] = container
         windowContentSigs[winId] = contentSignature(content)
         windowNames[winId] = w.optString("name", "")
+        windowConfigForOverlay[winId] = w
         // 布局完成后应用截取/旋转/镜像（取景与矩阵中心都依赖实际视图尺寸），未就绪则等首次布局再补
         container.post { applyTransformWhenReady(view, w) }
         // 特效旋转/缩放叠在窗口容器上：新窗要按当前特效账补一次（窗口重建后重放）
@@ -6708,6 +6716,7 @@ class MainActivity : AppCompatActivity() {
             windowViews[p.winId] = container
             windowContentSigs[p.winId] = contentSignature(p.content)
             windowNames[p.winId] = p.win.optString("name", "")
+            windowConfigForOverlay[p.winId] = p.win
             videoSurfaces[p.winId] = VideoSurface(container, canvas, p.win, PlaySettings())
         }
         refreshShareGroup(folderId)
@@ -6790,6 +6799,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * ImageView 版窗口变换。测试图卡和存量测试背景都走这里，矩阵与 TextureView 的
+     * crop→拉伸填满窗口框→90°/270° 预缩→旋转→镜像保持同一语义。
+     */
+    private fun applyImageViewCrop(view: ImageView, vw: Int, vh: Int, w: JSONObject?): Boolean {
+        if (vw <= 0 || vh <= 0) return false
+        val fvw = vw.toFloat()
+        val fvh = vh.toFloat()
+        val crop = w?.let { cropRect(it) } ?: floatArrayOf(0f, 0f, 1f, 1f)
+        val rot = w?.optInt("rotation", 0) ?: 0
+        val flip = w?.optString("flip", "none") ?: "none"
+        val fullCrop = crop[0] == 0f && crop[1] == 0f && crop[2] == 1f && crop[3] == 1f
+        if (fullCrop && rot == 0 && flip == "none") {
+            view.scaleType = ImageView.ScaleType.FIT_XY
+            view.imageMatrix = Matrix()
+            return true
+        }
+        val drawable = view.drawable
+        val dw = drawable?.intrinsicWidth?.toFloat() ?: 0f
+        val dh = drawable?.intrinsicHeight?.toFloat() ?: 0f
+        if (dw <= 0f || dh <= 0f) {
+            view.scaleType = ImageView.ScaleType.FIT_XY
+            view.imageMatrix = Matrix()
+            return true
+        }
+        val cx = fvw / 2f
+        val cy = fvh / 2f
+        val m = Matrix()
+        m.setScale(fvw / dw, fvh / dh)
+        if (!fullCrop) {
+            m.postTranslate(-crop[0] * fvw, -crop[1] * fvh)
+            m.postScale(1f / crop[2], 1f / crop[3])
+        }
+        if (rot == 90 || rot == 270) m.postScale(fvh / fvw, fvw / fvh, cx, cy)
+        if (rot != 0) m.postRotate(rot.toFloat(), cx, cy)
+        if (flip == "h") m.postScale(-1f, 1f, cx, cy)
+        if (flip == "v") m.postScale(1f, -1f, cx, cy)
+        view.scaleType = ImageView.ScaleType.MATRIX
+        view.imageMatrix = m
+        return true
+    }
+
+    /**
      * Arena 对标：窗口内容变换 = 输入截取（InputRect）+ 框内旋转 + 镜像，窗口 x/y/w/h 不变。
      * 截取只能落在真正的 TextureView 上（视频/HDMI 窗口外层还有容器 FrameLayout），故递归查找；
      * 无 TextureView 的内容（纯色占位 View）退化为 View 属性做旋转/镜像。
@@ -6827,6 +6878,7 @@ class MainActivity : AppCompatActivity() {
         val vw = view.width.toFloat()
         val vh = view.height.toFloat()
         if (vw <= 0f || vh <= 0f) return false
+        if (view is ImageView) return applyImageViewCrop(view, view.width, view.height, w)
         var sx = 1f
         var sy = 1f
         if (rot == 90 || rot == 270) {
@@ -8016,6 +8068,7 @@ class MainActivity : AppCompatActivity() {
         windowViews.clear()
         windowContentSigs.clear()
         windowNames.clear()
+        windowConfigForOverlay.clear()
         // 窗口都没了，LOGO 层也就没有落点（两块根一起暂停解码，播放器实例留着等重建复用）
         hideLogoLayer(logoMain)
         hideLogoLayer(logoAux)
