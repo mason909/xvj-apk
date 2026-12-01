@@ -31,7 +31,7 @@ const body = method('updateFxCurtains')
   .replace(/\bmaxOf\(/g, 'Math.max(')
   .replace(/\b(\d+)f\b/g, '$1')
   .replace(/\bif \(([^)]*)\) ([^\n]+?) else ([^\n]+)/g, '(($1) ? ($2) : ($3))')
-  .replace(/\b(flSurface|auxRoot|applyFxStrobe|applyFxCurtain|panelBlackoutOn|fxBlackout|fxStrobeHz|fxStrobeOn)\b/g, 'this.$1');
+  .replace(/\b(flSurface|auxRoot|applyFxStrobe|applyFxCurtain|panelBlackoutOn|fxBlackout|fxStrobeHz|fxStrobeOn|strobeFlashArgb|effectiveStrobeCode)\b/g, 'this.$1');
 assert.doesNotMatch(body, /\bif\b|\bval\b|\bmaxOf\b|\d+f\b/);
 const update = new Function(`return function() {${body}};`)();
 
@@ -51,7 +51,12 @@ function render(overrides = {}) {
     fxBlackout: 0,
     fxStrobeHz: 8,
     fxStrobeOn: true,
-    applyFxStrobe: (root, isMain, alpha) => calls.push(['strobe', root, isMain, alpha]),
+    // 取色函数按 Kotlin 同口径桩一份：DMX 持有频闪时回到白帧码 0
+    dmxHoldsStrobe: false,
+    fxStrobeColorCode: 0,
+    effectiveStrobeCode: function () { return this.dmxHoldsStrobe ? 0 : this.fxStrobeColorCode; },
+    strobeFlashArgb: function (code) { return code === 0 ? 'white' : 'code' + code; },
+    applyFxStrobe: (root, isMain, alpha, argb) => calls.push(['strobe', root, isMain, alpha, argb]),
     applyFxCurtain: (root, isMain, alpha) => calls.push(['black', root, isMain, alpha]),
     ...overrides,
   };
@@ -61,11 +66,20 @@ function render(overrides = {}) {
 
 test('频闪亮帧为不透明白色，主副屏同步', () => {
   assert.deepEqual(render(), [
-    ['strobe', 'main', true, 1],
-    ['strobe', 'aux', false, 1],
+    ['strobe', 'main', true, 1, 'white'],
+    ['strobe', 'aux', false, 1, 'white'],
     ['black', 'main', true, 0],
     ['black', 'aux', false, 0],
   ]);
+});
+
+test('闪色带选中红/黑后亮帧换成该色，暗帧仍是画面本身', () => {
+  assert.equal(render({ fxStrobeColorCode: 2 })[0][4], 'code2');
+  assert.equal(render({ fxStrobeColorCode: 1, fxStrobeOn: false })[0][3], 0);
+});
+
+test('DMX 驱动频闪时闪帧回到白，不跟随 PAD 闪色带', () => {
+  assert.equal(render({ dmxHoldsStrobe: true, fxStrobeColorCode: 4 })[0][4], 'white');
 });
 
 test('频闪暗帧撤掉白色，不误按黑场基线压成透明', () => {
@@ -93,7 +107,8 @@ test('主副屏各有一份白色层与黑色层，重建重放清空副屏旧�
   assert.match(source, /private var fxStrobeAux: View\? = null/);
   assert.match(source, /private var fxCurtainMain: View\? = null/);
   assert.match(source, /private var fxCurtainAux: View\? = null/);
-  assert.match(method('applyFxStrobe'), /setBackgroundColor\(Color\.WHITE\)/);
+  assert.match(method('applyFxStrobe'), /setBackgroundColor\(argb\)/);
+  assert.match(method('applyFxStrobe'), /if \(v\.tag != argb\)/);
   assert.match(method('applyFxStrobe'), /ViewGroup\.LayoutParams\.MATCH_PARENT/);
   assert.match(method('applyFxCurtain'), /setBackgroundColor\(Color\.BLACK\)/);
   const dismiss = method('dismissAuxPresentation');
@@ -206,6 +221,48 @@ test('跳动缩放与 DMX ZOOM 相乘，关掉取消 tick 并归 1.0', () => {
   assert.match(restart, /FxController\.bounceScaleAt\(SystemClock\.elapsedRealtime\(\) - fxBounceStartedAtMs\)/);
   assert.match(restart, /postDelayed\(this, 16L\)/);
   assert.match(source, /override fun onBounce\(on: Boolean\) \{\s+fxBounceOn = on\s+restartFxBounce\(\)/);
+});
+
+test('闪色线序：枚举 0 白 1 黑 2 红 3 冰蓝 4 绿 5 玫红 6 金，越界夹回白', () => {
+  const enums = /enum class FxStrobeColor\(val code: Int\) \{\s*([\s\S]*?)\n\}/.exec(fxSource)[1];
+  const codes = [...enums.matchAll(/(\w+)\((\d)\)/g)].map(m => [m[1], Number(m[2])]);
+  assert.deepEqual(codes, [
+    ['WHITE', 0], ['BLACK', 1], ['RED', 2], ['ICE_BLUE', 3], ['GREEN', 4], ['MAGENTA', 5], ['GOLD', 6],
+  ]);
+  assert.match(fxSource, /enum class FxKind \{[^}]*STROBE_COLOR/);
+  assert.match(fxSource, /FxKind\.STROBE_COLOR -> Math\.round\(value\)\.takeIf \{ it in 0\.\.FxStrobeColor\.values\(\)\.size \} \?: 0/);
+  assert.match(fxSource, /fun onStrobeColor\(code: Int\)/);
+});
+
+test('闪色走 sink 且只认表内码，DMX 通道表不含闪色', () => {
+  const lands = [...fxSource.matchAll(/FxKind\.STROBE_COLOR -> sink\.onStrobeColor\(\s*([\s\S]*?)\n\s*\)/g)];
+  assert.equal(lands.length, 2, 'land 与 emit 各一处');
+  assert.ok(lands.every(l => /FxStrobeColor\.values\(\)\.firstOrNull \{ it\.code == raw \}\?\.code \?: FxStrobeColor\.WHITE\.code/.test(l[1])));
+  const channels = /val DMX_FX_CHANNELS = mapOf\(([\s\S]*?)\n\)/.exec(fxSource)[1];
+  assert.doesNotMatch(channels, /STROBE_COLOR/);
+});
+
+test('闪色是偏好：全关/断信释放特效仍保留，不跟着回白', () => {
+  assert.match(/fun releaseAll\(\) \{([\s\S]*?)\n    \}/.exec(fxSource)[1], /if \(kind == FxKind\.STROBE_COLOR\) continue/);
+  assert.match(/fun clearRemote\(\) \{([\s\S]*?)\n    \}/.exec(fxSource)[1], /if \(kind == FxKind\.STROBE_COLOR\) continue/);
+  assert.match(fxSource, /fun ownerOf\(kind: FxKind\): FxOwner\? = appliedOwner\[kind\]/);
+});
+
+test('闪帧取色与 PAD 闪色带同色系，白兜底；命令侧 0~6 才落地', () => {
+  const table = /private fun strobeFlashArgb\(code: Int\): Int = when \(code\) \{([\s\S]*?)\n    \}/.exec(source)[1];
+  const rgb = [...table.matchAll(/FxStrobeColor\.(\w+)\.code -> Color\.argb\((\d+), (\d+), (\d+), (\d+)\)/g)];
+  assert.deepEqual(rgb.map(m => m[1]), ['BLACK', 'RED', 'ICE_BLUE', 'GREEN', 'MAGENTA', 'GOLD']);
+  assert.ok(rgb.every(m => Number(m[2]) === 255));
+  assert.equal(Number(rgb.find(m => m[1] === 'BLACK')[3]), 0);
+  assert.match(table, /else -> Color\.WHITE/);
+  const cmd = source.slice(source.indexOf('val kindName = cmd.optString("kind"'), source.indexOf('val raw = FxController.rawOf(kind, value)'));
+  assert.match(cmd, /\(kind == FxKind\.COLOR \|\| kind == FxKind\.STROBE_COLOR\) &&/);
+  assert.match(cmd, /value !in 0f\.\.6f/);
+});
+
+test('闪色落到 sink 后立刻重排幕布，日志能读出人话', () => {
+  assert.match(source, /override fun onStrobeColor\(code: Int\) \{\s+fxStrobeColorCode = code\s+updateFxCurtains\(\)/);
+  assert.match(source, /FxKind\.STROBE_COLOR -> FxStrobeColor\.values\(\)\.firstOrNull \{ it\.code == raw \}\?\.name \?: "白"/);
 });
 
 console.log(`fx regression selftest: ${checks} checks passed`);

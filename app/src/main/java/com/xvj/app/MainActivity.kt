@@ -361,10 +361,12 @@ class MainActivity : AppCompatActivity() {
     private var auxPanelBlackout: View? = null
 
     // ========== 特效层（DMX 通道 2~7 / PAD·云端 fx 动作）==========
-    // 层级（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。
+    // 层级（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 频闪亮帧 < 全关黑布/特效黑幕 < 运维文字。
     // 特效只改视图/播放器状态，不落 config、不进 rev；窗口重建后按这里的账重放。
     private var fxBlackout = 0f
     private var fxStrobeHz = 0f
+    /** 闪帧颜色（PAD 闪色带线序）：DMX 驱动频闪时不参与，见 updateFxCurtains */
+    private var fxStrobeColorCode = 0
     private var fxRotateDps = 0f
     private var fxZoom = 1f
     private var fxLoopOn = false
@@ -423,6 +425,11 @@ class MainActivity : AppCompatActivity() {
         override fun onStrobe(hz: Float) {
             fxStrobeHz = hz.coerceAtLeast(0f)
             restartFxStrobe()
+        }
+
+        override fun onStrobeColor(code: Int) {
+            fxStrobeColorCode = code
+            updateFxCurtains()
         }
 
         override fun onRotate(degPerSec: Float) {
@@ -2581,6 +2588,7 @@ class MainActivity : AppCompatActivity() {
         FxKind.SPEED -> "%.2fx".format(FxController.speedRate(raw))
         FxKind.COLOR -> FxColor.values().firstOrNull { it.code == raw }?.name ?: "原色"
         FxKind.BOUNCE -> if (raw >= 128) "开" else "停"
+        FxKind.STROBE_COLOR -> FxStrobeColor.values().firstOrNull { it.code == raw }?.name ?: "白"
     }
 
     /** 一路通道变动 → 一次墙板式按键（同格再按 = 下一支，见 applyPanelSource） */
@@ -3761,10 +3769,11 @@ class MainActivity : AppCompatActivity() {
                                 publishAck(cmdId, false, "OFFLINE")
                                 return@post
                             }
-                            if (kind == FxKind.COLOR &&
+                            // COLOR / STROBE_COLOR 是枚举线序：越界一律拒，不静默夹进合法值
+                            if ((kind == FxKind.COLOR || kind == FxKind.STROBE_COLOR) &&
                                 (!value.isFinite() || value != value.toInt().toFloat() || value !in 0f..6f)
                             ) {
-                                logToFile("远端色彩值非法：$value", "WARN", "FX", "CONFLICT")
+                                logToFile("远端 $kind 值非法：$value", "WARN", "FX", "CONFLICT")
                                 publishAck(cmdId, false, "CONFLICT")
                                 return@post
                             }
@@ -8418,18 +8427,34 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 黑场与白色频闪分层合成：黑色层压住白色亮帧，墙板全关则始终全黑 */
+    /** 黑场与频闪分层合成：黑色幕压住亮帧，墙板全关则始终全黑 */
     private fun updateFxCurtains() {
         val base = maxOf(if (panelBlackoutOn) 1f else 0f, fxBlackout)
         val flash = if (fxStrobeHz > 0f && !panelBlackoutOn && fxStrobeOn) 1f else 0f
-        // 白色层必须先入场，随后黑色层置顶，避免亮帧盖住黑场
-        applyFxStrobe(flSurface, true, flash)
-        applyFxStrobe(auxRoot, false, flash)
+        val flashArgb = strobeFlashArgb(effectiveStrobeCode())
+        // 亮帧层必须先入场，随后黑色幕置顶，避免闪帧盖住黑场
+        applyFxStrobe(flSurface, true, flash, flashArgb)
+        applyFxStrobe(auxRoot, false, flash, flashArgb)
         applyFxCurtain(flSurface, true, base)
         applyFxCurtain(auxRoot, false, base)
     }
 
-    private fun applyFxStrobe(root: FrameLayout?, isMain: Boolean, alpha: Float) {
+    /** 老板口径：DMX 通道 3 驱动的频闪不跟随 PAD 闪色带，只有远端接手的频闪才用选定颜色 */
+    private fun effectiveStrobeCode(): Int =
+        if (fx.ownerOf(FxKind.STROBE) == FxOwner.DMX) FxStrobeColor.WHITE.code else fxStrobeColorCode
+
+    /** 闪帧取色与 PAD 闪色带同色系；黑 = 黑帧盖住画面的快闪黑，与 BLACKOUT 的持续关灯不同 */
+    private fun strobeFlashArgb(code: Int): Int = when (code) {
+        FxStrobeColor.BLACK.code -> Color.argb(255, 0, 0, 0)
+        FxStrobeColor.RED.code -> Color.argb(255, 255, 46, 46)
+        FxStrobeColor.ICE_BLUE.code -> Color.argb(255, 82, 215, 255)
+        FxStrobeColor.GREEN.code -> Color.argb(255, 21, 209, 99)
+        FxStrobeColor.MAGENTA.code -> Color.argb(255, 255, 77, 172)
+        FxStrobeColor.GOLD.code -> Color.argb(255, 255, 201, 26)
+        else -> Color.WHITE
+    }
+
+    private fun applyFxStrobe(root: FrameLayout?, isMain: Boolean, alpha: Float, argb: Int) {
         if (root == null) return
         val cur = if (isMain) fxStrobeMain else fxStrobeAux
         if (alpha <= 0.001f && fxStrobeHz <= 0f) {
@@ -8441,12 +8466,16 @@ class MainActivity : AppCompatActivity() {
         }
         val created = cur == null
         val v = cur ?: View(this).apply {
-            setBackgroundColor(Color.WHITE)
             isClickable = false
             root.addView(this, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         if (isMain) fxStrobeMain = v else fxStrobeAux = v
+        // 换色只重设一次底色：半个周期改一次背景会让整层重新.invalidate
+        if (v.tag != argb) {
+            v.setBackgroundColor(argb)
+            v.tag = argb
+        }
         v.alpha = alpha
         v.bringToFront()
         if (created) applyDebugUi()
@@ -8477,7 +8506,7 @@ class MainActivity : AppCompatActivity() {
         if (created) applyDebugUi()
     }
 
-    /** 纯色 < 礼物 < 白色频闪 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
+    /** 纯色 < 礼物 < 频闪亮帧 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
     private fun restackFxLayers() {
         applyFxColor()
         fxColorMain?.bringToFront()

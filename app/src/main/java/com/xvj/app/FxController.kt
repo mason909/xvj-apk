@@ -10,11 +10,20 @@ import kotlin.math.cos
  *
  * 只允许在主线程调用（sink 直接改 View/Player）。
  */
-enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR, BOUNCE }
+enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR, BOUNCE, STROBE_COLOR }
 
 /** PAD 色彩控制面固定线序；0 = 原色，3 = 保留明暗的黑白，其余为灰度线性加深着色。 */
 enum class FxColor(val code: Int) {
     RED(1), ICE_BLUE(2), MONO(3), GREEN(4), MAGENTA(5), GOLD(6)
+}
+
+/**
+ * 频闪亮帧颜色，与 PAD StrobeColor 同线序。
+ * 只随远端（PAD）下发，不占 DMX 通道：通道 3 驱动频闪时盒子恒用白帧。
+ * BLACK 是"黑一下亮一下"的快闪黑，与 BLACKOUT（持续关灯）不同语义。
+ */
+enum class FxStrobeColor(val code: Int) {
+    WHITE(0), BLACK(1), RED(2), ICE_BLUE(3), GREEN(4), MAGENTA(5), GOLD(6)
 }
 
 enum class FxOwner { DMX, REMOTE }
@@ -29,6 +38,7 @@ sealed interface FxResult {
 interface FxSink {
     fun onBlackout(alpha: Float)
     fun onStrobe(hz: Float)
+    fun onStrobeColor(code: Int)
     fun onRotate(degPerSec: Float)
     fun onZoom(scale: Float)
     fun onLoop(on: Boolean)
@@ -102,6 +112,7 @@ class FxController(
             }
             FxKind.COLOR -> Math.round(value).takeIf { it in 0..FxColor.values().size } ?: 0
             FxKind.BOUNCE -> if (value >= 0.5f) 255 else 0
+            FxKind.STROBE_COLOR -> Math.round(value).takeIf { it in 0..FxStrobeColor.values().size } ?: 0
         }.coerceIn(0, 255)
     }
 
@@ -165,6 +176,9 @@ class FxController(
             FxKind.SPEED -> sink.onSpeed(speedRate(raw))
             FxKind.COLOR -> sink.onColor(raw)
             FxKind.BOUNCE -> sink.onBounce(raw >= 128)
+            FxKind.STROBE_COLOR -> sink.onStrobeColor(
+                FxStrobeColor.values().firstOrNull { it.code == raw }?.code ?: FxStrobeColor.WHITE.code
+            )
         }
         return if (released) FxResult.Released else FxResult.Applied
     }
@@ -182,6 +196,8 @@ class FxController(
     /** 断信/退出/全关时调用：所有特效回基线，DMX 基线清空（复联首帧重新只记基线，防一上电爆闪） */
     fun releaseAll() {
         for (kind in FxKind.values()) {
+            // 闪色是"今晚用什么色闪"的偏好，不是一道特效；全关/断信后仍要留着
+            if (kind == FxKind.STROBE_COLOR) continue
             state[kind] = 0
             emit(kind, 0)
         }
@@ -195,6 +211,7 @@ class FxController(
     /** 只释放远端特效，DMX 已落地的通道保留当前状态 */
     fun clearRemote() {
         for (kind in FxKind.values()) {
+            if (kind == FxKind.STROBE_COLOR) continue
             if (appliedOwner[kind] == FxOwner.DMX && holdsByDmx(kind)) continue
             state[kind] = 0
             appliedOwner.remove(kind)
@@ -209,6 +226,9 @@ class FxController(
 
     fun snapshot(): Map<FxKind, Int> = state.toMap()
 
+    /** 某个特效当前由谁落地：渲染侧据此判断「DMX 驱动的频闪不跟随 PAD 闪色」 */
+    fun ownerOf(kind: FxKind): FxOwner? = appliedOwner[kind]
+
     private fun emit(kind: FxKind, raw: Int) {
         when (kind) {
             FxKind.BLACKOUT -> sink.onBlackout(blackoutAlpha(raw))
@@ -219,6 +239,9 @@ class FxController(
             FxKind.SPEED -> sink.onSpeed(speedRate(raw))
             FxKind.COLOR -> sink.onColor(raw)
             FxKind.BOUNCE -> sink.onBounce(raw >= 128)
+            FxKind.STROBE_COLOR -> sink.onStrobeColor(
+                FxStrobeColor.values().firstOrNull { it.code == raw }?.code ?: FxStrobeColor.WHITE.code
+            )
         }
     }
 

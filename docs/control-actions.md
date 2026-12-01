@@ -8,7 +8,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 > 状态：活跃。最后核对：2026-12-01。
 
-2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
+2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）与闪色（STROBE_COLOR）。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
 上层设计见 `xvj-pad/docs/architecture.md` §3/§10，DMX 特效数值见 `docs/dmx-fx-channels.md`。
 
 ## 1. 信封
@@ -48,7 +48,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | --- | --- | --- | --- |
 | `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` main/second | 优先在目标屏找在播这一格的窗口（共享组取基准）换成单只素材 | 只换 playlist，不开第二路解码；目标屏无素材窗时落到另一块有素材窗的屏；切格/重建/墙板照常恢复轮播 |
 | `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一路 luma-key 解码，按该屏可见的 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成 | 隐藏或禁用窗不出礼物；播完或 12s 自动收层；墙板全关中回 `BUSY` |
-| `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR/BOUNCE、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR 与 BOUNCE 只走远端 |
+| `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR/BOUNCE/STROBE_COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR、BOUNCE、STROBE_COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |
 | `pause_all` | — | 所有窗口播放器 `playWhenReady = false` | 无播放器回 `OFFLINE` |
 | `resume_all` | — | 撤远端黑幕 + 恢复所有播放器 | 黑幕被 DMX 持有回 `BUSY` |
@@ -66,6 +66,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | SPEED | 0.25..2.0 | 1 |
 | COLOR | 整数 0..6：0 原色、1 全红、2 冰蓝、3 黑白、4 全绿、5 玫红、6 金色 | 0 |
 | BOUNCE | ≥0.5 = 开（120 BPM 一拍 500ms 缩放 100%→110%→100%），<0.5 = 停 | 0 |
+| STROBE_COLOR | 整数 0..6：0 白、1 黑、2 红、3 冰蓝、4 绿、5 玫红、6 金（频闪**亮帧**取色，与 `FxStrobeColor` 同线序） | 0 |
 
 COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性加深**（灰度 `L` 与目标色 `C` 计算 `max(0, L+C-1)`），形成所选色的单色明暗；3 只把素材 TextureView 去色、保留明暗，黑幕和运维文字不变。0 撤掉效果。Android 12 及以上直接对素材窗和 LOGO 应用 RenderEffect；Android 12 以下五色回退为不透明纯色覆盖。礼物不参与 COLOR 着色或 MONO 去色。
 
@@ -73,11 +74,12 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 
 ## 3. 设备侧行为
 
-- **单一落点**：特效只经 `FxController`（`app/src/main/java/com/xvj/app/FxController.kt`），DMX 通道 2..7 与 PAD 的 `fx` 共用它；COLOR 不占 DMX 通道，只接受 REMOTE，不存在第二份实现。
+- **单一落点**：特效只经 `FxController`（`app/src/main/java/com/xvj/app/FxController.kt`），DMX 通道 2..7 与 PAD 的 `fx` 共用它；COLOR、STROBE_COLOR 不占 DMX 通道，只接受 REMOTE，不存在第二份实现。
 - **双屏形态**：当前为异显双路，主屏 3840×2160，副屏通过 `Presentation` 独立输出 1920×1080；不是切片克隆。
-- **层级**（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 白色频闪 < 全关黑布/特效黑幕 < 运维文字。Android 12 及以上五色直接作用于素材窗与 LOGO；Android 12 以下的纯色覆盖、礼物、频闪与黑幕都是运行期加进主副两块根，收层/重建后按账重排（`restackFxLayers`）。
+- **层级**（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 频闪亮帧 < 全关黑布/特效黑幕 < 运维文字。Android 12 及以上五色直接作用于素材窗与 LOGO；Android 12 以下的纯色覆盖、礼物、频闪与黑幕都是运行期加进主副两块根，收层/重建后按账重排（`restackFxLayers`）。
 - **礼物逐窗合成**：每块屏只保留一路礼物解码，成员取该屏当前可见的 A/B/HDMI 素材窗，复用 `windowGeom`、`cropRect`、透明度、亮度与旋转/镜像；隐藏窗、禁用窗和其他屏的窗口不参与。窗口更新/重建、点歌窗显隐和副屏热插拔都会重算成员。普通素材与礼物同语义：按显式 crop 取景并拉伸填满窗口，允许变形，不做隐藏比例裁切。
-- **黑幕合成**：黑色幕布有效 alpha = max(墙板全关 ? 1 : 0, 特效黑场)；频闪是独立白色覆盖层，50% 占空白/黑交替并位于黑色幕布之下。黑场压暗亮帧，墙板全关期间不闪白（全关始终盖得住）。
+- **黑幕合成**：黑色幕布有效 alpha = max(墙板全关 ? 1 : 0, 特效黑场)；频闪是独立覆盖层，50% 占空「亮帧/画面」交替并位于黑色幕布之下。黑场压暗亮帧，墙板全关期间不闪亮帧（全关始终盖得住）。
+- **闪色**：`STROBE_COLOR` 只决定频闪**亮帧**的取色（白/黑/红/冰蓝/绿/玫红/金，见 `strobeFlashArgb`，与 PAD 闪色带同色系）；暗帧始终是画面本身。1 = **快闪黑**（黑帧盖住画面一下、亮一下），与 BLACKOUT 的持续关灯不同语义，两者可叠加。频闪由 DMX 通道 3 驱动时亮帧恒为白，不跟随 PAD 闪色带（`fx.ownerOf(STROBE)` 判定）。闪色是偏好，`releaseAll` / `clearRemote` 都不抹它，窗口重建后按覆盖表重放。
 - **旋转/缩放**：作用在窗口容器（配置的裁剪/旋转/镜像是 TextureView 内部的另一层），绕窗口中心；窗口重建后按覆盖表重放。
 - **跳动**：BOUNCE 只接受远端，不占 DMX 通道。开启后按 120 BPM 一拍 500ms 循环缩放，`scale = 1 + 0.1 × (1 − cos 2πφ) / 2`，与 DMX ZOOM 相乘后作用于两块屏所有素材窗，不作用于 LOGO 与礼物；关闭、`fx_clear`、释放全部窗口、重建后都归 1.0 / 按覆盖表重放（重放相位从 0 开始）。
 - **LOOP / 速度**：改播放器参数，换清单/重建后由 `playFolderInWindow` 重新落一次；LOOP 释放后回 `loopPlay ? ALL : OFF`。这两项仍可由 DMX 使用，但 PAD 已移除对应按钮。
@@ -110,5 +112,6 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 8. 六色逐个点击：主副屏素材与 LOGO 同时变所选色单色明暗且保持；切格、重建、送礼后颜色仍在；五个彩色块不露原素材彩色。
 9. 黑白：主副屏素材只去色、明暗仍在，黑幕与 debug 文字不变；原色撤销。
 10. 黑场钢琴键：按下全黑，松手恢复此前保持的色彩；取消触摸也会释放；DMX 持有黑场时 PAD 回 `BUSY`。
-11. 礼物：A/B/HDMI 窗与礼物几何、crop、旋转一致；隐藏点歌窗或禁用窗后礼物同步消失；默认 crop 时整帧填满窗口（允许变形），显式 crop 时直接取景、无隐藏裁切；切格/重建/送礼后礼物仍在色彩层上方且不受 COLOR/MONO 影响，白色频闪和黑幕仍压住礼物。
+11. 礼物：A/B/HDMI 窗与礼物几何、crop、旋转一致；隐藏点歌窗或禁用窗后礼物同步消失；默认 crop 时整帧填满窗口（允许变形），显式 crop 时直接取景、无隐藏裁切；切格/重建/送礼后礼物仍在色彩层上方且不受 COLOR/MONO 影响，频闪亮帧和黑幕仍压住礼物。
 12. 跳动：点开看两块屏素材窗 500ms 一拍缩放、LOGO 与礼物不动；再点一下归 1.0；叠加 DMX ZOOM 时倍率相乘；持有时切幕/重建仍跳（相位重来）；断网重连后 PAD 补发 0 收层。
+13. 闪色：`fx STROBE_COLOR 2` 后按住频闪 → 亮帧是红色；`1` 变快闪黑（黑一下亮一下，不同于黑场常黑）；`0` 回白；先 `fx STROBE 8` 再由 DMX 注帧持有通道 3 → 亮帧恒白；全关再全开后闪色仍保留。
