@@ -1,6 +1,8 @@
 package com.xvj.app
 
 import android.os.SystemClock
+import kotlin.math.PI
+import kotlin.math.cos
 
 /**
  * DMX 特效层与远端（PAD/云端）特效动作共用的唯一状态机。
@@ -8,7 +10,7 @@ import android.os.SystemClock
  *
  * 只允许在主线程调用（sink 直接改 View/Player）。
  */
-enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR }
+enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR, BOUNCE }
 
 /** PAD 色彩控制面固定线序；0 = 原色，3 = 保留明暗的黑白，其余为灰度线性加深着色。 */
 enum class FxColor(val code: Int) {
@@ -32,6 +34,7 @@ interface FxSink {
     fun onLoop(on: Boolean)
     fun onSpeed(rate: Float)
     fun onColor(code: Int)
+    fun onBounce(on: Boolean)
 }
 
 /** 通道号 - 1 是帧数组下标；通道 1 是切格事件，不在这张表里 */
@@ -49,6 +52,15 @@ class FxController(
     companion object {
         const val DEADZONE = 2
         const val THROTTLE_MS = 33L
+
+        /** 跳动：120 BPM 一拍一循环（100%→110%→100%），只走远端，不占 DMX 通道 */
+        const val BOUNCE_CYCLE_MS = 500L
+        const val BOUNCE_PEAK_SCALE = 0.1f
+
+        fun bounceScaleAt(elapsedMs: Long): Float {
+            val phase = (elapsedMs % BOUNCE_CYCLE_MS).toFloat() / BOUNCE_CYCLE_MS
+            return 1f + BOUNCE_PEAK_SCALE * (1f - cos(2f * PI.toFloat() * phase)) * 0.5f
+        }
 
         /** raw → 物理量。0 一律是基线（释放）。 */
         fun blackoutAlpha(raw: Int): Float = (raw and 0xFF) / 255f
@@ -89,6 +101,7 @@ class FxController(
                 else -> (128 + Math.round((value - 1f) * 127f)).coerceAtMost(255)
             }
             FxKind.COLOR -> Math.round(value).takeIf { it in 0..FxColor.values().size } ?: 0
+            FxKind.BOUNCE -> if (value >= 0.5f) 255 else 0
         }.coerceIn(0, 255)
     }
 
@@ -151,6 +164,7 @@ class FxController(
             FxKind.LOOP -> sink.onLoop(loopOn(raw))
             FxKind.SPEED -> sink.onSpeed(speedRate(raw))
             FxKind.COLOR -> sink.onColor(raw)
+            FxKind.BOUNCE -> sink.onBounce(raw >= 128)
         }
         return if (released) FxResult.Released else FxResult.Applied
     }
@@ -204,6 +218,7 @@ class FxController(
             FxKind.LOOP -> sink.onLoop(loopOn(raw))
             FxKind.SPEED -> sink.onSpeed(speedRate(raw))
             FxKind.COLOR -> sink.onColor(raw)
+            FxKind.BOUNCE -> sink.onBounce(raw >= 128)
         }
     }
 

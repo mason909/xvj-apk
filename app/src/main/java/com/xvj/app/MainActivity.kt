@@ -383,6 +383,11 @@ class MainActivity : AppCompatActivity() {
     private var fxCurtainAux: View? = null
     private var fxStrobeTick: Runnable? = null
     private var fxRotateTick: Runnable? = null
+    /** 跳动：120 BPM 一拍一循环，缩放与 DMX ZOOM 相乘后落到窗口容器 */
+    private var fxBounceOn = false
+    private var fxBounceScale = 1f
+    private var fxBounceTick: Runnable? = null
+    private var fxBounceStartedAtMs = 0L
     /** DMX 链路最近一次收帧时刻（elapsedRealtime）：0 = 本进程还没收过 */
     private var dmxLastFrameAtMs = 0L
     private var dmxLossLogged = false
@@ -443,6 +448,11 @@ class MainActivity : AppCompatActivity() {
         override fun onColor(code: Int) {
             fxColorCode = code.coerceIn(0, FxColor.values().size)
             restackFxLayers()
+        }
+
+        override fun onBounce(on: Boolean) {
+            fxBounceOn = on
+            restartFxBounce()
         }
     }
 
@@ -8521,10 +8531,31 @@ class MainActivity : AppCompatActivity() {
         mqttHandler.post(tick)
     }
 
+    private fun restartFxBounce() {
+        fxBounceTick?.let { mqttHandler.removeCallbacks(it) }
+        fxBounceTick = null
+        if (!fxBounceOn) {
+            fxBounceScale = 1f
+            applyFxTransforms()
+            return
+        }
+        fxBounceStartedAtMs = SystemClock.elapsedRealtime()
+        fxBounceScale = 1f
+        val tick = object : Runnable {
+            override fun run() {
+                fxBounceScale = FxController.bounceScaleAt(SystemClock.elapsedRealtime() - fxBounceStartedAtMs)
+                applyFxTransforms()
+                mqttHandler.postDelayed(this, 16L)
+            }
+        }
+        fxBounceTick = tick
+        mqttHandler.post(tick)
+    }
+
     /** 特效变换叠在配置变换之外：配置旋转/裁剪作用在 TextureView，这里只动窗口容器 */
     private fun applyFxTransforms() {
         val deg = fxAngleDeg
-        val scale = fxZoom
+        val scale = fxZoom * fxBounceScale
         for (v in windowViews.values.toSet()) {
             v.rotation = deg
             v.scaleX = scale

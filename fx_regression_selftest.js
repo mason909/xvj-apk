@@ -8,6 +8,10 @@ const source = fs.readFileSync(
   path.join(__dirname, 'app', 'src', 'main', 'java', 'com', 'xvj', 'app', 'MainActivity.kt'),
   'utf8'
 );
+const fxSource = fs.readFileSync(
+  path.join(__dirname, 'app', 'src', 'main', 'java', 'com', 'xvj', 'app', 'FxController.kt'),
+  'utf8'
+);
 
 function method(name) {
   const signature = new RegExp(`private fun ${name}\\([^)]*\\)\\s*\\{`).exec(source);
@@ -170,6 +174,38 @@ test('原色与黑白不生成彩色覆盖，黑白仍只对素材去色', () =>
   assert.match(color, /applyMonoEffect\(auxRoot, mono\)/);
   assert.doesNotMatch(color, /FxColor\.(?:ORIGINAL|MONO)\.code ->/);
   assert.match(color, /else -> 0/);
+});
+
+test('跳动 120 BPM 一拍 500ms，峰值 110% 且首尾归 100%', () => {
+  const cycle = Number(/BOUNCE_CYCLE_MS = (\d+)L/.exec(fxSource)[1]);
+  const peak = Number(/BOUNCE_PEAK_SCALE = ([\d.]+)f/.exec(fxSource)[1]);
+  assert.equal(cycle, 500);
+  assert.equal(peak, 0.1);
+  assert.match(fxSource, /1f - cos\(2f \* PI\.toFloat\(\) \* phase\)/);
+  const scaleAt = ms => 1 + peak * (1 - Math.cos(2 * Math.PI * (ms % cycle) / cycle)) / 2;
+  assert.ok(Math.abs(scaleAt(0) - 1) < 1e-6);
+  assert.ok(Math.abs(scaleAt(250) - 1.1) < 1e-6);
+  assert.ok(Math.abs(scaleAt(500) - 1) < 1e-6);
+  assert.ok(scaleAt(125) > 1.04 && scaleAt(125) < 1.06);
+});
+
+test('BOUNCE 只走远端：FxKind/rawOf/sink 已接，DMX 通道表不含', () => {
+  assert.match(fxSource, /enum class FxKind \{[^}]*BOUNCE/);
+  assert.match(fxSource, /FxKind\.BOUNCE -> if \(value >= 0\.5f\) 255 else 0/);
+  assert.match(fxSource, /fun onBounce\(on: Boolean\)/);
+  assert.match(fxSource, /FxKind\.BOUNCE -> sink\.onBounce\(raw >= 128\)/);
+  const channels = /val DMX_FX_CHANNELS = mapOf\(([\s\S]*?)\n\)/.exec(fxSource)[1];
+  assert.doesNotMatch(channels, /BOUNCE/);
+});
+
+test('跳动缩放与 DMX ZOOM 相乘，关掉取消 tick 并归 1.0', () => {
+  assert.match(method('applyFxTransforms'), /val scale = fxZoom \* fxBounceScale/);
+  const restart = method('restartFxBounce');
+  assert.match(restart, /fxBounceTick\?\.let \{ mqttHandler\.removeCallbacks\(it\) \}/);
+  assert.match(restart, /if \(!fxBounceOn\) \{[\s\S]*?fxBounceScale = 1f/);
+  assert.match(restart, /FxController\.bounceScaleAt\(SystemClock\.elapsedRealtime\(\) - fxBounceStartedAtMs\)/);
+  assert.match(restart, /postDelayed\(this, 16L\)/);
+  assert.match(source, /override fun onBounce\(on: Boolean\) \{\s+fxBounceOn = on\s+restartFxBounce\(\)/);
 });
 
 console.log(`fx regression selftest: ${checks} checks passed`);

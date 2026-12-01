@@ -1,14 +1,14 @@
 ---
 status: active
-last_verified: 2026-11-29
+last_verified: 2026-12-01
 source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 ---
 
 # DMX512 特效通道表（XVJ 灯头规格书）
 
-> 状态：活跃。最后核对：2026-11-29。
+> 状态：活跃。最后核对：2026-12-01。
 
-2026-11-25 定，2026-11-28 补 PAD 色彩说明。DMX 通道 1 是切格，通道 2~7 是六个特效；PAD 色彩 COLOR 只走远端，不占 DMX 通道。
+2026-11-25 定，2026-11-28 补 PAD 色彩说明，2026-12-01 补跳动（BOUNCE，仅远端）。DMX 通道 1 是切格，通道 2~7 是六个特效；PAD 色彩 COLOR 与跳动 BOUNCE 只走远端，不占 DMX 通道。
 
 一句话：**通道 1 是事件（切格），通道 2~7 是状态（特效），一个通道一个特效；0 一律表示"释放/让权"。**
 
@@ -25,7 +25,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | 7 | 播放速度 `SPEED` | 释放 | 1..128 → 0.25..1.0；129..255 → 1.0..2.0 | 电平 |
 | 8..20 | 预留 | — | — | — |
 
-- **8..20 预留**给后续特效（候选：频闪强度、礼物编号、亮度曲线）。**21..512 副板不转发** —— `DmxFrameParser.CHANNELS = 20`，这是硬件上限；真要更多路必须换/改副板固件（厂家依赖），当前 6 个特效装得下，不动。
+- **8..20 预留**给后续特效（候选：频闪强度、礼物编号、亮度曲线）。**21..512 副板不转发** —— `DmxFrameParser.CHANNELS = 20`，这是硬件上限；真要更多路必须换/改副板固件（厂家依赖），当前 6 个特效装得下，不动。**BOUNCE（跳动）不占通道**，只在 `FxKind` 里存在，只接受远端。
 - 通道表**写死在 APK**，不开放配置（沿用通道 1 的既有口径）。云端只做只读展示。
 - 不做「一个值对应一个特效」：频闪是 1..20Hz 连续量，不是 255 档开关。
 
@@ -62,7 +62,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 ## 5. 设备侧接口（唯一落点）
 
 ```kotlin
-enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR }
+enum class FxKind { BLACKOUT, STROBE, ROTATE, ZOOM, LOOP, SPEED, COLOR, BOUNCE }
 enum class FxOwner { DMX, REMOTE }          // REMOTE = PAD / 云端
 
 sealed interface FxResult {
@@ -81,6 +81,7 @@ interface FxSink {
     fun onLoop(on: Boolean)
     fun onSpeed(rate: Float)       // 1f = 原速
     fun onColor(code: Int)         // 0 原色；1..6 固定色彩线序，只由 REMOTE 调用
+    fun onBounce(on: Boolean)      // 跳动开关，只由 REMOTE 调用
 }
 
 class FxController(private val sink: FxSink) {
