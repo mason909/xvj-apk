@@ -133,4 +133,21 @@ test('默认 crop 让整帧填满窗口（允许变形），显式 crop 直接�
   assert.doesNotMatch(main, /outputAspect/);
 });
 
+test('礼物用松亮度键削黑底，LOGO 保持硬键，亮部仍不透明', () => {
+  assert.match(share, /enum class LumaKeyMode \{ NONE, LOGO, GIFT \}/);
+  assert.match(start, /ShareCanvasView\(this, LumaKeyMode\.GIFT\)/);
+  assert.match(main, /ShareCanvasView\(this, LumaKeyMode\.LOGO\)/);
+  const giftShader = /private const val GIFT_LUMA_FRAGMENT_SRC = """[\s\S]*?smoothstep\(0\.04, 0\.16, l\) \* vParam\.x/;
+  const logoShader = /private const val LUMA_FRAGMENT_SRC = """[\s\S]*?smoothstep\(0\.02, 0\.10, l\) \* vParam\.x/;
+  assert.match(share, giftShader);
+  assert.match(share, logoShader);
+  const smoothstep = (edge0, edge1, x) => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+  assert.ok(smoothstep(0.04, 0.16, 0.08) < 0.3);
+  assert.equal(smoothstep(0.04, 0.16, 0.16), 1);
+  assert.ok(smoothstep(0.02, 0.10, 0.08) > 0.8);
+});
+
 console.log(`gift regression selftest: ${checks} checks passed`);

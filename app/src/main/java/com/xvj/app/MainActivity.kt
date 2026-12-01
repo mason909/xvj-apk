@@ -36,7 +36,7 @@
  *         本机连点只管"退出"，回来靠桌面图标 / HOME 键 / 云端唤回）
  * 【A-16】实时截图（云端令牌回传，见 captureAndUploadScreenshot）
  * 【A-17】LOGO 叠加层（config.logo；applyLogoField / refreshLogoLayer / buildLogoMembers /
- *         startLogoPlayer / startLogoDownload；主屏与副屏各一层：各自解码 + ShareCanvasView(lumaKey) 按窗画入）
+ *         startLogoPlayer / startLogoDownload；主屏与副屏各一层：各自解码 + ShareCanvasView(LumaKeyMode.LOGO) 按窗画入）
  * （A-05 已随"单播放器点播"旧链路一起删除，编号保留空位）
  * ─────────────────────────────────────────────────
  * 
@@ -482,7 +482,7 @@ class MainActivity : AppCompatActivity() {
     private var lowWaterHealRunning = false
 
     // ========== LOGO 叠加层（config.logo）==========
-    // 房间级一份 LOGO 视频 + 每扇素材窗里的落点。设备端自己画：ShareCanvasView(lumaKey) 按每扇窗
+    // 房间级一份 LOGO 视频 + 每扇素材窗里的落点。设备端自己画：ShareCanvasView(LumaKeyMode.LOGO) 按每扇窗
     // 自己的矩形各画一遍，纯黑底按亮度键透出下层。主屏/副屏两块根各一份实例（见 LogoLayer）。
     /** 云端下发的 LOGO 配置（已归一；null = 没设）。prefs 里 logo_json 是它的冷启动缓存 */
     private var logoJson: JSONObject? = null
@@ -1914,7 +1914,7 @@ class MainActivity : AppCompatActivity() {
     // 房间级一只 LOGO 视频，按配置落进若干素材窗。两道闸门同时为真才出：
     //   1) 窗口 id 在 logo.windows[A|B] 名单里（哪幕的名单都行，名单本身只表达"这扇窗允许"）；
     //   2) 这扇窗此刻在播的那一格 play_settings.logo === true（切到没开 LOGO 的格就不显示）。
-    // 设备端只起**一路解码**：ExoPlayer 出帧进 ShareCanvasView(lumaKey=true) 的离屏纹理，
+    // 设备端只起**一路解码**：ExoPlayer 出帧进 ShareCanvasView(LumaKeyMode.LOGO) 的离屏纹理，
     // 画布再按每扇成员窗的 LOGO 矩形各画一遍（纯黑底按亮度键透出下层，取舍见 ShareCanvasView 注释）。
     // 不起 N 路播放器的理由与同格共享解码相同：这台盒子 4K60 已吃满 CPU，多一路解码换不来画质，
     // 只多一份 dma-buf 泄漏风险。
@@ -2186,11 +2186,11 @@ class MainActivity : AppCompatActivity() {
         layer.player?.pause()
     }
 
-    /** 懒建 LOGO 画布（lumaKey 亮度键）与容器：1×1 占位挂在这层的根上，显隐与几何由 showLogoLayer 管 */
+    /** 懒建 LOGO 画布（LumaKeyMode.LOGO 硬亮度键）与容器：1×1 占位挂在这层的根上，显隐与几何由 showLogoLayer 管 */
     private fun ensureLogoCanvas(layer: LogoLayer): ShareCanvasView? {
         layer.canvas?.let { return it }
         val root = (if (layer === logoAux) auxRoot else flSurface) ?: return null
-        val canvas = ShareCanvasView(this, lumaKey = true)
+        val canvas = ShareCanvasView(this, LumaKeyMode.LOGO)
         val container = FrameLayout(this).apply { visibility = View.GONE }
         container.addView(canvas, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -8753,7 +8753,7 @@ class MainActivity : AppCompatActivity() {
         if (root == null || root.width <= 0 || root.height <= 0) return false
         val members = giftWindowMembers(root, scenes)
         if (members.isEmpty()) return false
-        val canvas = ShareCanvasView(this, lumaKey = true)
+        val canvas = ShareCanvasView(this, LumaKeyMode.GIFT)
         val container = FrameLayout(this).apply { tag = GIFT_TAG }
         container.addView(canvas, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))

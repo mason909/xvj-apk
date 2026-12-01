@@ -39,18 +39,18 @@ import java.util.concurrent.TimeUnit
  *  - 取景或旋转让采样越出纹理边界时按夹边取样（边缘拉伸），原来是容器黑底。
  * 单窗房间完全不走这条路，画面链路与改动前逐字节一致。
  *
- * 【LOGO 模式】[lumaKey] = true 时同一套画布改成 Resolume Auto Mask 口径的亮度键：LOGO 素材是
- * 纯黑底视频，黑像素必须完全透出下层（不做这一步整块 LOGO 矩形会把窗口画面糊黑）。键（alpha）只取
- * **源亮度**，颜色不被键二次衰减，窗口亮度只压暗颜色、不把键打折——否则整块 LOGO 会被乘两遍而发灰
- * 发透。SurfaceFlinger 对 TextureView 只按预乘 alpha 混合，拿不到真正的 additive，所以颜色夹到键
- * 以内交给"src + dst*(1-key)"合成，观感与 Resolume 的 Auto Mask 混叠一致。
+ * 【亮度键】LOGO 用硬键（纯黑底透出、亮部实心贴屏）；礼物用松一档的键，礼物素材的黑底常带
+ * 压缩噪点，硬键会把 0.04~0.16 的暗底也压成不透明，显得黑色很重。礼物键只抬高近黑门槛，亮部
+ * 仍保持 alpha=1，不整体降低礼物透明度。
  *
  * 【线程】一个视图一条 GL HandlerThread + 一个 EGL 上下文，两者都活到 shutdown。喂解码器的那块
  * 离屏 SurfaceTexture 就长在这个上下文里，所以它不随 TextureView 承载用的 st 生灭：后台/失焦时
  * 框架收掉 st，我们只摘掉对应那层窗口表面；回前台再挂一块新的，解码端全程不必重来。
  * updateTexImage 只在 GL 线程上调；几何改动来自主线程（synchronized 交接，下一帧自然生效）。
  */
-class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : TextureView(context), TextureView.SurfaceTextureListener {
+enum class LumaKeyMode { NONE, LOGO, GIFT }
+
+class ShareCanvasView(context: Context, private val keyMode: LumaKeyMode = LumaKeyMode.NONE) : TextureView(context), TextureView.SurfaceTextureListener {
 
     /** 一扇成员窗在画布里的画面参数。坐标是画布内部像素（不是整屏），由调用方按并集矩形换算 */
     data class Member(
@@ -443,7 +443,12 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
 
     private fun buildProgram(): Int {
         val vs = compile(GLES20.GL_VERTEX_SHADER, VERTEX_SRC) ?: return 0
-        val fs = compile(GLES20.GL_FRAGMENT_SHADER, if (lumaKey) LUMA_FRAGMENT_SRC else FRAGMENT_SRC) ?: return 0
+        val fragment = when (keyMode) {
+            LumaKeyMode.LOGO -> LUMA_FRAGMENT_SRC
+            LumaKeyMode.GIFT -> GIFT_LUMA_FRAGMENT_SRC
+            LumaKeyMode.NONE -> FRAGMENT_SRC
+        }
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, fragment) ?: return 0
         val p = GLES20.glCreateProgram()
         GLES20.glAttachShader(p, vs)
         GLES20.glAttachShader(p, fs)
@@ -532,7 +537,7 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
         """
 
         /**
-         * LOGO 模式的硬亮度键（老板口径：要不透明、像贴在窗口上的实体，只把纯黑底透掉）：
+         * LOGO 的硬亮度键（老板口径：要不透明、像贴在窗口上的实体，只把纯黑底透掉）：
          * 键 = 源亮度做 smoothstep 近二值化——超过噪声线的像素一律 alpha=1 实心盖住下层，
          * 只有纯黑底 alpha=0 透出；不再按亮度渐隐，否则 LOGO 内部起伏永远半透明飘着。
          * 颜色按键正规预乘（rgb×键×窗口亮度），实体部分整块替换背景而不是叠加。
@@ -547,6 +552,24 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
                 vec4 c = texture2D(sTexture, vTexCoord);
                 float l = max(c.r, max(c.g, c.b));
                 float a = smoothstep(0.02, 0.10, l) * vParam.x;
+                gl_FragColor = vec4(c.rgb * vParam.y * a, a);
+            }
+        """
+
+        /**
+         * 礼物的松亮度键：礼物黑底常带编码噪点，硬键到 0.10 仍会把近黑底压成不透明。
+         * 把黑位门槛抬到 0.04~0.16，只让近黑更早透出；亮部仍 alpha=1，不整体降礼物透明度。
+         */
+        private const val GIFT_LUMA_FRAGMENT_SRC = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            varying vec2 vParam;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                vec4 c = texture2D(sTexture, vTexCoord);
+                float l = max(c.r, max(c.g, c.b));
+                float a = smoothstep(0.04, 0.16, l) * vParam.x;
                 gl_FragColor = vec4(c.rgb * vParam.y * a, a);
             }
         """
