@@ -2580,6 +2580,7 @@ class MainActivity : AppCompatActivity() {
         FxKind.LOOP -> if (FxController.loopOn(raw)) "持有" else "释放"
         FxKind.SPEED -> "%.2fx".format(FxController.speedRate(raw))
         FxKind.COLOR -> FxColor.values().firstOrNull { it.code == raw }?.name ?: "原色"
+        FxKind.BOUNCE -> if (raw >= 128) "开" else "停"
     }
 
     /** 一路通道变动 → 一次墙板式按键（同格再按 = 下一支，见 applyPanelSource） */
