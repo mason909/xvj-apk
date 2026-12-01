@@ -6483,7 +6483,7 @@ class MainActivity : AppCompatActivity() {
             // 尺寸仍为 0 时由 applyTransformWhenReady 挂一次性布局监听补做。
             val cv = c.getChildAt(0)
             if (cv != null) c.post {
-                applyTransformWhenReady(cv, w, winId, isVideoContentType(w.optJSONObject("content") ?: JSONObject()))
+                applyTransformWhenReady(cv, w)
             }
         }
         // 共享解码组按全组最新几何重排画面（并集矩形 + 每扇窗自己的矩形）；主屏、副屏两块根一起
@@ -6605,7 +6605,7 @@ class MainActivity : AppCompatActivity() {
         windowContentSigs[winId] = contentSignature(content)
         windowNames[winId] = w.optString("name", "")
         // 布局完成后应用截取/旋转/镜像（取景与矩阵中心都依赖实际视图尺寸），未就绪则等首次布局再补
-        container.post { applyTransformWhenReady(view, w, winId, isVideoContentType(content)) }
+        container.post { applyTransformWhenReady(view, w) }
         // 特效旋转/缩放叠在窗口容器上：新窗要按当前特效账补一次（窗口重建后重放）
         container.post { applyFxTransforms() }
         val cr = cropRect(w)
@@ -6771,24 +6771,14 @@ class MainActivity : AppCompatActivity() {
      * Arena 对标：窗口内容变换 = 输入截取（InputRect）+ 框内旋转 + 镜像，窗口 x/y/w/h 不变。
      * 截取只能落在真正的 TextureView 上（视频/HDMI 窗口外层还有容器 FrameLayout），故递归查找；
      * 无 TextureView 的内容（纯色占位 View）退化为 View 属性做旋转/镜像。
-     * HDMI 采集窗不走自动裁边：整帧按窗口矩形拉伸（不保比例），素材窗按源比例居中裁切、不拉伸。
+     * 所有窗口同语义：按显式 crop 取景并拉伸填满窗口矩形（允许变形），不做隐藏的比例裁切。
      * 每次调用都完整重设变换（含恒等情况），保证编辑器把截取/旋转改回默认时画面能复位。
      * @return true = 已应用；false = 目标尺寸还是 0（尚未布局），调用方需要重试（见 [applyTransformWhenReady]）
      */
-    private fun applyWindowTransform(
-        view: View,
-        w: JSONObject,
-        sourceWidth: Int = 16,
-        sourceHeight: Int = 9,
-        preserveAspect: Boolean = true
-    ): Boolean {
+    private fun applyWindowTransform(view: View, w: JSONObject): Boolean {
         val rot = w.optInt("rotation", 0)
         val flip = w.optString("flip", "none")
-        val crop = if (preserveAspect) {
-            val vw = (view as? TextureView)?.width ?: view.width
-            val vh = (view as? TextureView)?.height ?: view.height
-            MediaAspect.sampleRect(cropRect(w), sourceWidth, sourceHeight, vw, vh, rot)
-        } else cropRect(w)
+        val crop = cropRect(w)
         val tvs = if (view is TextureView) listOf(view) else findTextureViews(view)
         if (tvs.isNotEmpty()) {
             // 一个窗口框里可能套着多层视图（画面 + 亮度遮罩），变换只套在 TextureView 上；
@@ -6836,19 +6826,8 @@ class MainActivity : AppCompatActivity() {
      * 于是取景裁切、90°/270° 预缩放、镜像整条丢掉且不再补 —— 表现就是"重启后画面没裁"。
      * 监听挂在真正承载画面的 TextureView 上（找不到时退回容器本身），首次非零布局即生效。
      */
-    private fun applyTransformWhenReady(
-        view: View,
-        w: JSONObject,
-        winId: String,
-        preserveAspect: Boolean
-    ) {
-        val source = videoSurfaces[winId]
-        fun apply(target: View): Boolean = applyWindowTransform(
-            target, w,
-            sourceWidth = if (preserveAspect) source?.videoWidth ?: 16 else 0,
-            sourceHeight = if (preserveAspect) source?.videoHeight ?: 9 else 0,
-            preserveAspect = preserveAspect
-        )
+    private fun applyTransformWhenReady(view: View, w: JSONObject) {
+        fun apply(target: View): Boolean = applyWindowTransform(target, w)
         if (apply(view)) return
         val watched: View = findTextureViews(view).firstOrNull() ?: view
         watched.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
@@ -7398,14 +7377,6 @@ class MainActivity : AppCompatActivity() {
         windowPlayers[winId] = player
         // 播放设置要等 playFolderInWindow 才知道播哪一格，这里先落默认值（顺序循环）
         videoSurfaces[winId] = VideoSurface(container, textureView, w, PlaySettings())
-        player.addListener(object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                val surface = videoSurfaces[winId]?.takeIf { it.texture === textureView } ?: return
-                surface.videoWidth = videoSize.width
-                surface.videoHeight = videoSize.height
-                container.post { applyTransformWhenReady(textureView, w, winId, true) }
-            }
-        })
 
         return container
     }
@@ -7660,9 +7631,7 @@ class MainActivity : AppCompatActivity() {
         val texture: TextureView,
         var winJson: JSONObject,
         var settings: PlaySettings,
-        var folderKey: String = "",
-        var videoWidth: Int = 16,
-        var videoHeight: Int = 9
+        var folderKey: String = ""
     )
 
     /**

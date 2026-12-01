@@ -112,14 +112,13 @@ test('MONO 去色跳过礼物容器，颜色变化不改变礼物', () => {
   assert.match(start, /tag = GIFT_TAG/);
 });
 
-test('普通单窗与礼物共享解码画布都按源比例居中裁切', () => {
-  assert.match(share, /internal object MediaAspect/);
-  assert.match(share, /MediaAspect\.sampleRect\(/);
-  assert.match(share, /decoderWidth = width/);
-  assert.match(share, /decoderHeight = height/);
-  assert.match(transform, /MediaAspect\.sampleRect\(cropRect\(w\), sourceWidth, sourceHeight, vw, vh, rot\)/);
-  assert.match(method('createVideoWindowView'), /surface\.videoWidth = videoSize\.width/);
-  assert.match(method('createVideoWindowView'), /surface\.videoHeight = videoSize\.height/);
+test('普通单窗与礼物共享解码画布都直接使用显式 crop，不做隐藏比例裁切', () => {
+  assert.doesNotMatch(share, /MediaAspect/);
+  assert.doesNotMatch(main, /MediaAspect/);
+  assert.match(share, /val crop = m\.crop/);
+  assert.match(transform, /val crop = cropRect\(w\)/);
+  assert.doesNotMatch(transform, /sourceWidth|sourceHeight|preserveAspect/);
+  assert.doesNotMatch(method('createVideoWindowView'), /videoWidth = videoSize\.width/);
 });
 
 test('视频尺寸早于画布就绪时，解码 SurfaceTexture 也按真实分辨率分配缓冲', () => {
@@ -127,28 +126,11 @@ test('视频尺寸早于画布就绪时，解码 SurfaceTexture 也按真实分�
   assert.match(share, /decoderTexture\?\.setDefaultBufferSize\(width, height\)/);
 });
 
-test('16:9 素材进入 16:9 窗口不裁切，方形窗口只裁左右', () => {
-  const source = share.slice(share.indexOf('internal object MediaAspect'));
-  assert.match(source, /val outputAspect = if \(turn == 90 \|\| turn == 270\) oh \/ ow else ow \/ oh/);
-  assert.match(source, /val cropAspect = crop\[2\] \* sw \/ \(crop\[3\] \* sh\)/);
-  assert.match(source, /val width = crop\[3\] \* sh \* outputAspect \/ sw/);
-  assert.match(source, /val height = crop\[2\] \* sw \/ outputAspect \/ sh/);
-  const sample = (crop, sw, sh, ow, oh, rotation = 0) => {
-    const turn = ((rotation % 360) + 360) % 360;
-    const outputAspect = turn === 90 || turn === 270 ? oh / ow : ow / oh;
-    const cropAspect = crop[2] * sw / (crop[3] * sh);
-    return cropAspect > outputAspect
-      ? [crop[0] + (crop[2] - crop[3] * sh * outputAspect / sw) / 2, crop[1], crop[3] * sh * outputAspect / sw, crop[3]]
-      : [crop[0], crop[1] + (crop[3] - crop[2] * sw / outputAspect / sh) / 2, crop[2], crop[2] * sw / outputAspect / sh];
-  };
-  assert.deepEqual(sample([0, 0, 1, 1], 1920, 1080, 1920, 1080), [0, 0, 1, 1]);
-  const square = sample([0, 0, 1, 1], 1920, 1080, 1080, 1080);
-  assert.ok(Math.abs(square[0] - 0.21875) < 1e-9);
-  assert.ok(Math.abs(square[2] - 0.5625) < 1e-9);
-  const rotated = sample([0, 0, 1, 1], 1920, 1080, 1920, 1080, 90);
-  assert.ok(Math.abs(rotated[0] - (175 / 512)) < 1e-9);
-  assert.ok(Math.abs(rotated[2] - (81 / 256)) < 1e-9);
-  assert.deepEqual(rotated, [175 / 512, 0, 81 / 256, 1]);
+test('默认 crop 让整帧填满窗口（允许变形），显式 crop 直接取景', () => {
+  assert.match(transform, /m\.setTranslate\(-crop\[0\] \* vw, -crop\[1\] \* vh\)/);
+  assert.match(transform, /m\.postScale\(1f \/ crop\[2\], 1f \/ crop\[3\]\)/);
+  assert.match(main, /private fun cropRect\(/);
+  assert.doesNotMatch(main, /outputAspect/);
 });
 
 console.log(`gift regression selftest: ${checks} checks passed`);

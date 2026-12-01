@@ -412,9 +412,7 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
      */
     private fun cornerUv(m: Member): FloatArray {
         val corners = floatArrayOf(0f, 0f, 1f, 0f, 1f, 1f, 0f, 1f)
-        val crop = MediaAspect.sampleRect(
-            m.crop, decoderWidth, decoderHeight, m.width, m.height, m.rotation
-        )
+        val crop = m.crop
         val cm = Matrix()
         cm.setTranslate(-crop[0], -crop[1])
         cm.postScale(1f / crop[2], 1f / crop[3])
@@ -552,31 +550,5 @@ class ShareCanvasView(context: Context, private val lumaKey: Boolean = false) : 
                 gl_FragColor = vec4(c.rgb * vParam.y * a, a);
             }
         """
-    }
-}
-
-internal object MediaAspect {
-    fun sampleRect(
-        crop: FloatArray,
-        sourceWidth: Int,
-        sourceHeight: Int,
-        outputWidth: Int,
-        outputHeight: Int,
-        rotation: Int
-    ): FloatArray {
-        val sw = sourceWidth.coerceAtLeast(1).toFloat()
-        val sh = sourceHeight.coerceAtLeast(1).toFloat()
-        val ow = outputWidth.coerceAtLeast(1).toFloat()
-        val oh = outputHeight.coerceAtLeast(1).toFloat()
-        val turn = ((rotation % 360) + 360) % 360
-        val outputAspect = if (turn == 90 || turn == 270) oh / ow else ow / oh
-        val cropAspect = crop[2] * sw / (crop[3] * sh)
-        return if (cropAspect > outputAspect) {
-            val width = crop[3] * sh * outputAspect / sw
-            floatArrayOf(crop[0] + (crop[2] - width) / 2f, crop[1], width, crop[3])
-        } else {
-            val height = crop[2] * sw / outputAspect / sh
-            floatArrayOf(crop[0], crop[1] + (crop[3] - height) / 2f, crop[2], height)
-        }
     }
 }
