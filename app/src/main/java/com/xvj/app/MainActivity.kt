@@ -179,7 +179,9 @@ import android.view.Gravity
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
 import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
@@ -8336,10 +8338,11 @@ class MainActivity : AppCompatActivity() {
         if (view is TextureView) {
             try {
                 // CI 的 android.jar 未暴露 RenderEffect，运行时反射调用 API 31 接口。
+                // 平台只有 color-filter 版效果接口，没有 matrix 版。
                 val effectClass = Class.forName("android.graphics.RenderEffect")
                 val effect = if (on) {
-                    effectClass.getMethod("createColorMatrixEffect", ColorMatrix::class.java)
-                        .invoke(null, ColorMatrix().apply { setSaturation(0f) })
+                    effectClass.getMethod("createColorFilterEffect", ColorFilter::class.java)
+                        .invoke(null, ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) }))
                 } else null
                 View::class.java.getMethod("setRenderEffect", effectClass).invoke(view, effect)
             } catch (_: ReflectiveOperationException) {
@@ -8391,8 +8394,8 @@ class MainActivity : AppCompatActivity() {
                     0.2126f, 0.7152f, 0.0722f, 0f, b - 1f,
                     0f, 0f, 0f, 1f, 0f
                 ))
-                effectClass.getMethod("createColorMatrixEffect", ColorMatrix::class.java)
-                    .invoke(null, matrix)
+                effectClass.getMethod("createColorFilterEffect", ColorFilter::class.java)
+                    .invoke(null, ColorMatrixColorFilter(matrix))
             }
             View::class.java.getMethod("setRenderEffect", effectClass).invoke(view, effect)
         } catch (e: ReflectiveOperationException) {

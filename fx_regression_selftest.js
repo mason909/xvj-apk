@@ -125,6 +125,20 @@ test('五色先灰度化再线性加深，Android 12 起直接染素材与 LOGO'
   assert.match(targets, /Build\.VERSION\.SDK_INT >= 31\) \{\s*for \(view in targets\) applyLinearBurnEffect\(view, argb\)/);
 });
 
+test('RenderEffect 走设备存在的 createColorFilterEffect，黑白与五色都包 ColorMatrixColorFilter', () => {
+  assert.doesNotMatch(source, /createColorMatrixEffect/);
+  assert.match(source, /import android\.graphics\.ColorFilter\n/);
+  assert.match(source, /import android\.graphics\.ColorMatrixColorFilter\n/);
+  for (const name of ['applyMonoEffect', 'applyLinearBurnEffect']) {
+    const body = method(name);
+    assert.doesNotMatch(body, /createColorMatrixEffect/);
+    assert.match(body, /getMethod\("createColorFilterEffect", ColorFilter::class\.java\)/);
+    assert.match(body, /ColorMatrixColorFilter\(/);
+  }
+  assert.match(method('applyMonoEffect'), /ColorMatrixColorFilter\(ColorMatrix\(\)\.apply \{ setSaturation\(0f\) \}\)/);
+  assert.match(method('applyLinearBurnEffect'), /ColorMatrixColorFilter\(matrix\)/);
+});
+
 test('线性加深白色高光呈目标色、黑位保持黑、红色素材不残留原色', () => {
   const color = method('applyFxColor');
   const red = Number(/FxColor\.RED\.code -> Color\.argb\(255, (\d+), (\d+), (\d+)\)/.exec(color)[1]);
