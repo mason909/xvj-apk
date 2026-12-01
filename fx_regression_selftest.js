@@ -117,9 +117,9 @@ test('五色先灰度化再线性加深，Android 12 起直接染素材与 LOGO'
   assert.ok(matrix);
   const coefficients = [...matrix[1].matchAll(/(\d+\.\d+)f/g)].map(match => Number(match[1]));
   assert.deepEqual(coefficients, [0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722]);
-  assert.match(burn, /0f, r - 1f,/);
-  assert.match(burn, /0f, g - 1f,/);
-  assert.match(burn, /0f, b - 1f,/);
+  assert.match(burn, /0f, \(r - 1f\) \* 255f,/);
+  assert.match(burn, /0f, \(g - 1f\) \* 255f,/);
+  assert.match(burn, /0f, \(b - 1f\) \* 255f,/);
   const targets = method('applyFxColorLayer');
   assert.match(targets, /windowViews\.values\.filter \{ it\.parent === root \} \+ listOfNotNull\(logo\.canvas\)/);
   assert.match(targets, /Build\.VERSION\.SDK_INT >= 31\) \{\s*for \(view in targets\) applyLinearBurnEffect\(view, argb\)/);
@@ -145,8 +145,10 @@ test('线性加深白色高光呈目标色、黑位保持黑、红色素材不�
   const green = Number(/FxColor\.RED\.code -> Color\.argb\(255, \d+, (\d+),/.exec(color)[1]);
   const blue = Number(/FxColor\.RED\.code -> Color\.argb\(255, \d+, \d+, (\d+)\)/.exec(color)[1]);
   const tint = [red / 255, green / 255, blue / 255];
+  // ColorMatrix 的平移列以 0..255 计，换算回 0..1 再比较。
   const burn = (source, target) => source.map((channel, index) =>
-    Math.max(0, 0.2126 * source[0] + 0.7152 * source[1] + 0.0722 * source[2] + target[index] - 1));
+    Math.max(0, 0.2126 * source[0] * 255 + 0.7152 * source[1] * 255 + 0.0722 * source[2] * 255
+      + target[index] * 255 - 255) / 255);
   assert.deepEqual(burn([0, 0, 0], tint), [0, 0, 0]);
   assert.ok(burn([1, 1, 1], tint).every((channel, index) => Math.abs(channel - tint[index]) < 1e-12));
   const tinted = burn([0.2, 0.8, 0.4], tint);

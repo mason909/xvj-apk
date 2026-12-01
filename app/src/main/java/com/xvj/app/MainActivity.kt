@@ -8388,10 +8388,11 @@ class MainActivity : AppCompatActivity() {
                 val r = Color.red(argb) / 255f
                 val g = Color.green(argb) / 255f
                 val b = Color.blue(argb) / 255f
+                // ColorMatrix 的平移列是 0..255，不是 0..1；少了这步五色都会退化成灰阶。
                 val matrix = ColorMatrix(floatArrayOf(
-                    0.2126f, 0.7152f, 0.0722f, 0f, r - 1f,
-                    0.2126f, 0.7152f, 0.0722f, 0f, g - 1f,
-                    0.2126f, 0.7152f, 0.0722f, 0f, b - 1f,
+                    0.2126f, 0.7152f, 0.0722f, 0f, (r - 1f) * 255f,
+                    0.2126f, 0.7152f, 0.0722f, 0f, (g - 1f) * 255f,
+                    0.2126f, 0.7152f, 0.0722f, 0f, (b - 1f) * 255f,
                     0f, 0f, 0f, 1f, 0f
                 ))
                 effectClass.getMethod("createColorFilterEffect", ColorFilter::class.java)
