@@ -46,7 +46,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 | action | 参数 | 落点 | 备注 |
 | --- | --- | --- | --- |
-| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` main/second | 优先在目标屏找在播这一格的窗口（共享组取基准）换成单只素材 | 只换 playlist，不开第二路解码；目标屏无素材窗时落到另一块有素材窗的屏；切格/重建/墙板照常恢复轮播 |
+| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` all/main/second | `all`（PAD 0.1.29 起默认）：主副两块根上找同目录的在播窗口（共享组取基准）各换一次，没给共享组的成员随基准一起变；`main/second` 只给旧版 PAD 用 | 只换 playlist，不开第二路解码；同目录没有素材窗时退回该屏通用素材窗；各屏都没可播窗才回 `CONFLICT`；切格/重建/墙板照常恢复轮播 |
 | `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一路 luma-key 解码，按该屏可见的 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成 | 隐藏或禁用窗不出礼物；播完或 12s 自动收层；墙板全关中回 `BUSY` |
 | `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR/BOUNCE/STROBE_COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR、BOUNCE、STROBE_COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |
@@ -95,7 +95,7 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 { "action": "fx", "kind": "STROBE", "value": 8.0 }
 ```
 
-- 只认上表 7 个动作；参数在云端先校验（scene/folder/material/window/kind/value），非法直接 400。
+- 只认上表 7 个动作；参数在云端先校验（scene/folder/material/window ∈ all·main·second/kind/value），非法直接 400。
 - 房间当前执行盒必须在线，否则 503 `OFFLINE`；同一 PAD 限 45 次/秒（XY 垫 30Hz 合并后仍有余量）。
 - 云端生成 `cmd_id` 并挂起 HTTP 响应，等设备 ack（2s 超时）；回执原样带回 `{ok, err, cmd_id, rev}`，并记一条 `operation_logs.pad_command`。
 - 管理台直测可走既有 `POST /api/devices/:id/command`（`DEVICE_ACTIONS` 已加入这 7 个动作，会原样下发参数）。
@@ -106,7 +106,7 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 2. DMX 注帧 STROBE 90 时 PAD 再写 STROBE → 回 `BUSY` 且画面不变；
 3. 停注 3s → 全部特效回基线、格子不动、日志一条 `DMX LOST`；
 4. 持特效时切幕/重建 → 旋转缩放与黑幕仍在（覆盖表重放）；
-5. `apply_material` 点 A30 某只 → 目标屏换单只；墙板切格后恢复正常轮播；
+5. `apply_material` 点 A30 某只（`window=all`）→ 主副屏同目录素材窗一起换单只；墙板切格后恢复正常轮播；
 6. `gift_play` → 主副屏可见的 A/B/HDMI 素材窗同位置出礼物，播完自动收；隐藏/禁用窗不出礼物；全关期间送礼回 `BUSY`；
 7. 断网 2s 后点按 → 云端 503/超时，现场画面不动。
 8. 六色逐个点击：主副屏素材与 LOGO 同时变所选色单色明暗且保持；切格、重建、送礼后颜色仍在；五个彩色块不露原素材彩色。
