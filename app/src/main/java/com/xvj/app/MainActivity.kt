@@ -1241,7 +1241,7 @@ class MainActivity : AppCompatActivity() {
         val cached = prefs.getString("scenes_json", null) ?: return
         try {
             applySceneConfigs(org.json.JSONObject(cached))
-            setStatus("离线恢复上次画面（待云端确认）")
+            // 不置状态文字：离线可用是设计要求，屏上不能出现"离线/待确认"字样，状态只进日志
             logToFile("冷启动按缓存恢复窗口（待云端确认）", "INFO", "WINDOW", "CONFIG")
         } catch (e: Exception) {
             Log.e(TAG, "冷启动恢复缓存失败: ${e.message}")
@@ -2942,9 +2942,7 @@ class MainActivity : AppCompatActivity() {
                         closeMqttCommandGate(clearPending = false)
                         Log.w(TAG, "MQTT Connection Lost: ${cause?.message}")
                         logToFile("MQTT Connection Lost: ${cause?.message}")
-                        mqttHandler.post {
-                            setStatus("云端连接断开，正在重连…")
-                        }
+                        // 断线不上屏：离线继续可用是设计要求，屏上出现"断开/重连"就破功了；状态只进日志
                         // P4 fix: 检查是否真的断了，再用退避策略重连
                         if (mqttClient?.isConnected != true) {
                             onMqttReconnectFailed()
@@ -2982,9 +2980,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     // 通道一通就先还旧账：上一次是怎么死的，全靠这几行
                     flushPreviousSessionLog()
-                    mqttHandler.post {
-                        setStatus("云端已连接", STATUS_ACK_MS)
-                    }
+                    // 连上也不提示：断线提示已经去掉，重连成功再弹一条"云端已连接"同样会打断画面
                     // P4 fix: 连接成功后执行，不要在闭包外裸调
                     checkForUpdate()
                 } catch (e: Exception) {
@@ -2997,10 +2993,7 @@ class MainActivity : AppCompatActivity() {
                     // 路由器还没拨号"——一次都不会再试。设备从此永久离线，且因为不再发心跳，
                     // 服务端的 rev 对账也拿不到任何补发机会，界面上只剩一个"离线"。
                     reconnectMQTT()
-                    mqttHandler.post {
-                        // 异常原文只进日志（上一行已写）；上屏文案给人看，不贴堆栈/英文
-                        setStatus("云端连接失败，正在重试…")
-                    }
+                    // 连接失败同样不上屏：屏上只留画面，原因在日志里（上一行已写）
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "MQTT setup error: ${e.message}")
