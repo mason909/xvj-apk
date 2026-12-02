@@ -152,6 +152,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
@@ -561,6 +562,14 @@ class MainActivity : AppCompatActivity() {
     private var mqttClient: MqttClient? = null
     private val mqttHandler = Handler(Looper.getMainLooper())
     private val statusHandler = Handler(Looper.getMainLooper())
+    /**
+     * MQTT 发送专用线程。
+     * Paho 的 QoS1 publish 要等到 broker 回 PUBACK；网络半死时这条等待会拖到 keepalive 判超时
+     * （15s×2），而 mqttHandler/statusHandler 都挂在主 looper 上 —— 云端一抖整屏跟着冻。
+     * 主线程只负责拼包，等确认的活全部串行放到这里（见 publishQos1）。
+     */
+    private val mqttTxThread = HandlerThread("xvj-mqtt-tx").apply { start() }
+    private val mqttTxHandler = Handler(mqttTxThread.looper)
     // 单线程语义：submit 的是"整轮同步任务"，一轮只占 1 个线程；
     // 池给到 4 只是为了让 auth 触发的同步和手动 sync 不互相排队，文件夹内部仍是逐个串行下载。
     private val downloadExecutor = Executors.newFixedThreadPool(4)
@@ -839,7 +848,7 @@ class MainActivity : AppCompatActivity() {
                 // 身份统一用 deviceId：服务端 device_logs.device_id 取自 topic，前端按 devices.id 查询
                 val lid = deviceId.ifEmpty { deviceFingerprint }
                 if (lid.isNotEmpty()) {
-                    mqttHandler.post {
+                    mqttTxHandler.post {
                         try {
                             val topic = "xvj/device/${lid}/log"
                             val payload = "${System.currentTimeMillis()} $level $module $msg"
@@ -1916,7 +1925,7 @@ class MainActivity : AppCompatActivity() {
                 put("frames", frameLedger.toJson(SystemClock.elapsedRealtime(), LEARN_FRAME_LIMIT))
                 put("timestamp", System.currentTimeMillis())
             }
-            client.publish("xvj/device/$id/frames", payload.toString().toByteArray(), 1, false)
+            publishQos1("xvj/device/$id/frames", payload.toString().toByteArray())
         } catch (e: Exception) {
             Log.w(TAG, "墙板帧快照上报失败: ${e.message}")
         }
@@ -2874,6 +2883,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * QoS1 发布的统一异步入口：主线程/回调线程只投递，等 PUBACK 在 xvj-mqtt-tx 上。
+     * 断开时直接丢弃：离线设备本来也收不到，补投由重连后的注册与 rev 对账兜底。
+     */
+    private fun publishQos1(topic: String, payload: ByteArray) {
+        mqttTxHandler.post {
+            try {
+                val client = mqttClient ?: return@post
+                if (!client.isConnected) {
+                    Log.w(TAG, "MQTT not connected, drop publish: $topic")
+                    return@post
+                }
+                client.publish(topic, payload, 1, false)
+            } catch (e: Exception) {
+                Log.e(TAG, "MQTT publish failed ($topic): ${e.message}")
+            }
+        }
+    }
+
     // 【A-02】 MQTT 连接
     // @tag: connectMQTT mqtt连接 broker连接
     /**
@@ -3076,7 +3104,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 put("timestamp", System.currentTimeMillis())
             }
-            mqttClient?.publish(statusTopic, payload.toString().toByteArray(), 1, false)
+            publishQos1(statusTopic, payload.toString().toByteArray())
             Log.d(TAG, "Status sent: $status (v$VERSION_CODE)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to send status: ${e.message}")
@@ -4633,6 +4661,8 @@ class MainActivity : AppCompatActivity() {
         activeShotConnection = null
         // 排程线程不归主线程管，不收就会在 Activity 退场后继续 connect 一次
         reconnectScheduler.shutdownNow()
+        // 发送线程收尾：quitSafely 会把已排队的最后几条（offline 状态）跑完再退
+        mqttTxThread.quitSafely()
     }
 
     /** 终端模式：吃掉返回键，不允许退出 */
@@ -9075,14 +9105,14 @@ class MainActivity : AppCompatActivity() {
             cmdAckCache[cmdId] = payload
             cmdInFlight.remove(cmdId)
         }
-        mqttClient?.publish("xvj/device/$id/ack", payload.toByteArray(), 1, false)
+        publishQos1("xvj/device/$id/ack", payload.toByteArray())
         logToFile("命令回执 cmd_id=$cmdId ok=$ok${if (!ok) " err=${err ?: ""}" else ""}", "INFO", "MQTT", "ACK")
     }
 
     private fun publishAckPayload(payload: String) {
         val id = prefs.getString("device_id", null)?.takeIf { it.isNotEmpty() }
             ?: deviceId.takeIf { it.isNotEmpty() } ?: return
-        mqttClient?.publish("xvj/device/$id/ack", payload.toByteArray(), 1, false)
+        publishQos1("xvj/device/$id/ack", payload.toByteArray())
     }
 
     /** 黑布盖到根容器最后一层（覆盖顺序只能靠 bringToFront，窗口容器都是 addView 进来的） */
