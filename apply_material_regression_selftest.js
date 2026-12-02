@@ -35,7 +35,7 @@ function test(name, fn) {
 
 test('all 口径在主副两块根上各找同目录素材窗', () => {
   assert.match(method, /if \(target == "all"\)/);
-  assert.match(method, /roots\.mapNotNull \{ root -> materialWindowOn\(folderKey, root\) \}/);
+  assert.match(method, /roots\.mapNotNull \{ root ->\s+materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)\s+\}/);
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
 });
 
@@ -46,9 +46,9 @@ test('同目录窗口优先共享组基准且只认有解码器的窗', () => {
   assert.match(windowOn, /onFolder\.firstOrNull \{ winShareGroup\[it\]\?\.leaderId == it \}/);
 });
 
-test('同目录没有素材窗时退回该屏通用素材窗', () => {
+test('同目录没有素材窗时按屏退回该屏通用素材窗', () => {
   assert.match(method, /materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)/);
-  assert.match(method, /roots\.firstNotNullOfOrNull \{ root -> anyPlayerWindowOn\(root\) \}/);
+  assert.match(method, /roots\.none \{ materialWindowOn\(folderKey, it\) != null \}/);
   assert.match(anyPlayerOn, /rootOfWinView\(it\.key\) === root && windowPlayers\.containsKey\(it\.key\)/);
 });
 
@@ -62,7 +62,7 @@ test('旧版 main/second 仍按目标屏优先、另一块兜底', () => {
 test('两块屏都没有可播素材窗时保持 CONFLICT', () => {
   assert.match(method, /主副屏都没有可播的素材窗/);
   assert.match(method, /publishAck\(cmdId, false, "CONFLICT"\)/);
-  assert.match(method, /if \(fallback == null\)/);
+  assert.match(method, /if \(picks\.isEmpty\(\)\)/);
   assert.match(method, /if \(winId == null\)/);
 });
 
@@ -75,8 +75,8 @@ test('换片只在拿到播放器后进行，日志带实际窗口与屏', () =>
 
 test('all 与旧口径落地后都回成功回执', () => {
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}\s+publishAck\(cmdId, true\)/);
-  assert.match(method, /playMaterialIn\(fallback, file, folderKey, filename\)\s+publishAck\(cmdId, true\)/);
   assert.match(method, /playMaterialIn\(winId, file, folderKey, filename\)\s+publishAck\(cmdId, true\)/);
+  assert.doesNotMatch(method, /val fallback = roots\.firstNotNullOfOrNull/);
 });
 
 console.log(`\n${passed} 项素材点播回归全部通过`);

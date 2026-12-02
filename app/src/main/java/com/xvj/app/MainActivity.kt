@@ -8709,21 +8709,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (target == "all") {
-            val picks = roots.mapNotNull { root -> materialWindowOn(folderKey, root) }
-            if (picks.isNotEmpty()) {
-                picks.forEach { playMaterialIn(it, file, folderKey, filename) }
-                publishAck(cmdId, true)
-                return
+            // 每块屏各自兜底：房间的素材窗未必绑在同一个目录（常见是自动选 A01），不能因为主屏命中就漏掉副屏
+            val picks = roots.mapNotNull { root ->
+                materialWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
             }
-            // 没有任何同目录素材窗时退回老口径，别让 PAD 全屏点播必然被拒
-            val fallback = roots.firstNotNullOfOrNull { root -> anyPlayerWindowOn(root) }
-            if (fallback == null) {
+            if (picks.isEmpty()) {
                 logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
                 publishAck(cmdId, false, "CONFLICT")
                 return
             }
-            logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
-            playMaterialIn(fallback, file, folderKey, filename)
+            if (roots.none { materialWindowOn(folderKey, it) != null }) {
+                logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
+            }
+            picks.forEach { playMaterialIn(it, file, folderKey, filename) }
             publishAck(cmdId, true)
             return
         }
