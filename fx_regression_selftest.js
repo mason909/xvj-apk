@@ -265,4 +265,15 @@ test('闪色落到 sink 后立刻重排幕布，日志能读出人话', () => {
   assert.match(source, /FxKind\.STROBE_COLOR -> FxStrobeColor\.values\(\)\.firstOrNull \{ it\.code == raw \}\?\.name \?: "白"/);
 });
 
+test('频闪跟帧时钟走，特效命令跳过命令队列直达执行', () => {
+  const strobe = method('restartFxStrobe');
+  assert.match(strobe, /Choreographer\.FrameCallback/);
+  assert.match(strobe, /postFrameCallback/);
+  assert.doesNotMatch(strobe, /postDelayed/);
+  assert.match(strobe, /500_000_000\.0 \/ fxStrobeHz/);
+  assert.match(source, /import android\.view\.Choreographer\n/);
+  assert.match(source, /mqttHandler\.postAtFrontOfQueue \{\s+if \(exited\)/);
+  assert.match(source, /mqttHandler\.postAtFrontOfQueue \{\s+fx\.clearRemote\(\)/);
+});
+
 console.log(`fx regression selftest: ${checks} checks passed`);

@@ -150,4 +150,29 @@ test('礼物用松亮度键削黑底，LOGO 保持硬键，亮部仍不透明', 
   assert.ok(smoothstep(0.02, 0.10, 0.08) > 0.8);
 });
 
+test('连点复用解码器：同一层只换清单，不再整套拆建', () => {
+  assert.match(start, /layer\.container\?\.parent === root/);
+  assert.match(start, /礼物换片（复用解码器）/);
+  const fast = start.slice(start.indexOf('复用快路'), start.indexOf('val canvas = ShareCanvasView'));
+  assert.match(fast, /cachedPlayer\.setMediaItem\(MediaItem\.fromUri\(Uri\.fromFile\(file\)\)\)/);
+  assert.match(fast, /cachedPlayer\.prepare\(\)/);
+  assert.match(fast, /applyGiftMembers\(root, layer, members\)/);
+  assert.match(fast, /armWatchdog\(\)/);
+  assert.doesNotMatch(fast, /ShareCanvasView\(|buildExoPlayer\(|root\.addView/);
+});
+
+test('换片后旧监听与旧看门狗按 token 作废', () => {
+  assert.match(main, /var token: Int = 0/);
+  assert.match(start, /val token = \+\+layer\.token/);
+  assert.match(start, /if \(layer\.token != token\) return/g);
+  assert.match(method('stopGiftOn'), /layer\.token\+\+/);
+});
+
+test('起播不再先全清礼物层，只收掉起不来（没有素材窗）的那块', () => {
+  const startGift = method('startGift');
+  assert.doesNotMatch(startGift, /^\s*stopAllGifts\(\)/);
+  assert.match(startGift, /if \(!main && giftMain\.player != null\) stopGiftOn\(flSurface, giftMain\)/);
+  assert.match(startGift, /if \(!aux && giftAux\.player != null\) stopGiftOn\(auxRoot, giftAux\)/);
+});
+
 console.log(`gift regression selftest: ${checks} checks passed`);

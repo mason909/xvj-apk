@@ -156,6 +156,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Choreographer
 import android.view.Display
 import android.view.MotionEvent
 import android.view.View
@@ -383,7 +384,8 @@ class MainActivity : AppCompatActivity() {
     private var fxStrobeAux: View? = null
     private var fxCurtainMain: View? = null
     private var fxCurtainAux: View? = null
-    private var fxStrobeTick: Runnable? = null
+    private var fxStrobeFrame: Choreographer.FrameCallback? = null
+    private var fxStrobeNextNs = 0L
     private var fxRotateTick: Runnable? = null
     /** 跳动：120 BPM 一拍一循环，缩放与 DMX ZOOM 相乘后落到窗口容器 */
     private var fxBounceOn = false
@@ -402,6 +404,9 @@ class MainActivity : AppCompatActivity() {
         var player: ExoPlayer? = null
         var watchdog: Runnable? = null
         var file: File? = null
+
+        /** 换片计数：换清单后旧监听/旧看门狗的回调一律作废 */
+        var token: Int = 0
     }
 
     private val giftMain = GiftLayer()
@@ -3783,10 +3788,11 @@ class MainActivity : AppCompatActivity() {
                         ack(false, "UNKNOWN")
                     } else {
                         ackDone = true
-                        mqttHandler.post {
+                        // 特效是幂等状态操作：跳过队列里积压的换格/重建任务直接落地，PAD 点按才跟手
+                        mqttHandler.postAtFrontOfQueue {
                             if (exited) {
                                 publishAck(cmdId, false, "OFFLINE")
-                                return@post
+                                return@postAtFrontOfQueue
                             }
                             // COLOR / STROBE_COLOR 是枚举线序：越界一律拒，不静默夹进合法值
                             if ((kind == FxKind.COLOR || kind == FxKind.STROBE_COLOR) &&
@@ -3794,13 +3800,13 @@ class MainActivity : AppCompatActivity() {
                             ) {
                                 logToFile("远端 $kind 值非法：$value", "WARN", "FX", "CONFLICT")
                                 publishAck(cmdId, false, "CONFLICT")
-                                return@post
+                                return@postAtFrontOfQueue
                             }
                             val raw = FxController.rawOf(kind, value)
                             if (kind == FxKind.COLOR && raw == FxColor.MONO.code && Build.VERSION.SDK_INT < 31) {
                                 logToFile("远端黑白特效需要 Android 12", "WARN", "FX", "CONFLICT")
                                 publishAck(cmdId, false, "CONFLICT")
-                                return@post
+                                return@postAtFrontOfQueue
                             }
                             when (fx.apply(kind, raw, FxOwner.REMOTE)) {
                                 FxResult.RejectedBusy -> {
@@ -3817,7 +3823,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 "fx_clear" -> {
                     ackDone = true
-                    mqttHandler.post {
+                    mqttHandler.postAtFrontOfQueue {
                         fx.clearRemote()
                         logToFile("远端特效全部释放（DMX 持有状态保留）", "INFO", "FX", "CLEAR")
                         publishAck(cmdId, true)
@@ -8594,23 +8600,37 @@ class MainActivity : AppCompatActivity() {
         applyDebugUi()
     }
 
+    /**
+     * 频闪跟屏幕帧时钟走（Choreographer），不用 postDelayed：
+     * 主线程一忙（换格/重建）定时器会积压成一阵乱闪，跟帧的相位最多丢一帧、节奏不漂。
+     * 半周期仍是 500/hz 毫秒（hz=1 → 亮暗各 500ms）；相位按整半周期推进，忙丢的帧不会拖慢整体。
+     */
     private fun restartFxStrobe() {
-        fxStrobeTick?.let { mqttHandler.removeCallbacks(it) }
-        fxStrobeTick = null
+        fxStrobeFrame?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        fxStrobeFrame = null
         fxStrobeOn = false
+        fxStrobeNextNs = 0L
         if (fxStrobeHz <= 0f) {
             updateFxCurtains()
             return
         }
-        val tick = object : Runnable {
-            override fun run() {
-                fxStrobeOn = !fxStrobeOn
-                updateFxCurtains()
-                mqttHandler.postDelayed(this, (500f / fxStrobeHz).toLong().coerceIn(10L, 500L))
+        val callback = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (fxStrobeHz <= 0f || fxStrobeFrame !== this) return
+                val halfNs = (500_000_000.0 / fxStrobeHz).toLong().coerceIn(10_000_000L, 500_000_000L)
+                if (fxStrobeNextNs == 0L) fxStrobeNextNs = frameTimeNanos
+                if (frameTimeNanos >= fxStrobeNextNs) {
+                    fxStrobeNextNs += halfNs
+                    // 落后超过两个半周期（卡顿）就贴回当前帧，避免补翻出一串爆闪
+                    if (frameTimeNanos - fxStrobeNextNs > halfNs) fxStrobeNextNs = frameTimeNanos + halfNs
+                    fxStrobeOn = !fxStrobeOn
+                    updateFxCurtains()
+                }
+                Choreographer.getInstance().postFrameCallback(this)
             }
         }
-        fxStrobeTick = tick
-        mqttHandler.post(tick)
+        fxStrobeFrame = callback
+        Choreographer.getInstance().postFrameCallback(callback)
     }
 
     private fun restartFxRotate() {
@@ -8823,9 +8843,12 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        stopAllGifts()
+        // 连点：上一只还在播的那层只换清单（startGiftOn 内走复用快路），不拆解码器；
+        // 起不来的那层（没有可见素材窗）才收掉，免得旧礼物留在前台
         val main = startGiftOn(flSurface, giftMain, file)
         val aux = startGiftOn(auxRoot, giftAux, file)
+        if (!main && giftMain.player != null) stopGiftOn(flSurface, giftMain)
+        if (!aux && giftAux.player != null) stopGiftOn(auxRoot, giftAux)
         if (!main && !aux) {
             logToFile("礼物起播失败：两块屏都没有可见的素材窗", "WARN", "PLAYBACK", "GIFT")
             publishAck(cmdId, false, "CONFLICT")
@@ -8925,6 +8948,30 @@ class MainActivity : AppCompatActivity() {
         if (root == null || root.width <= 0 || root.height <= 0) return false
         val members = giftWindowMembers(root, scenes)
         if (members.isEmpty()) return false
+        val token = ++layer.token
+        fun armWatchdog() {
+            layer.watchdog?.let { mqttHandler.removeCallbacks(it) }
+            layer.watchdog = Runnable { if (layer.token == token) stopGiftOn(root, layer) }
+                .also { mqttHandler.postDelayed(it, GIFT_MAX_MS) }
+        }
+
+        // 复用快路：这层上一只礼物还挂在根上，就只换清单并重置看门狗。
+        // 连点时省掉整套拆建（Surface/GL/解码器全留着），台架实测 300~1300ms 只剩换源时间。
+        val cachedPlayer = layer.player
+        if (cachedPlayer != null && layer.canvas != null && layer.container?.parent === root) {
+            layer.file = file
+            applyGiftMembers(root, layer, members)
+            cachedPlayer.stop()
+            cachedPlayer.repeatMode = Player.REPEAT_MODE_OFF
+            cachedPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            cachedPlayer.prepare()
+            cachedPlayer.playWhenReady = true
+            armWatchdog()
+            restackFxLayers()
+            logToFile("礼物换片（复用解码器）：${file.name}", "INFO", "PLAYBACK", "GIFT")
+            return true
+        }
+
         val canvas = ShareCanvasView(this, LumaKeyMode.GIFT)
         val container = FrameLayout(this).apply { tag = GIFT_TAG }
         container.addView(canvas, FrameLayout.LayoutParams(
@@ -8940,14 +8987,17 @@ class MainActivity : AppCompatActivity() {
         canvas.onDecoderSurface = { surf -> player.setVideoSurface(surf) }
         player.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (layer.token != token) return
                 canvas.setDecoderSize(videoSize.width, videoSize.height)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
+                if (layer.token != token) return
                 if (state == Player.STATE_ENDED) stopGiftOn(root, layer)
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (layer.token != token) return
                 logToFile("礼物解码失败：${error.errorCodeName} ${error.message ?: ""}", "ERROR", "PLAYBACK", "GIFT")
                 stopGiftOn(root, layer)
             }
@@ -8959,12 +9009,13 @@ class MainActivity : AppCompatActivity() {
         applyGiftMembers(root, layer, members)
         player.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
         player.prepare()
-        layer.watchdog = Runnable { stopGiftOn(root, layer) }.also { mqttHandler.postDelayed(it, GIFT_MAX_MS) }
+        armWatchdog()
         restackFxLayers()
         return true
     }
 
     private fun stopGiftOn(root: FrameLayout?, layer: GiftLayer) {
+        layer.token++
         layer.watchdog?.let { mqttHandler.removeCallbacks(it) }
         layer.watchdog = null
         layer.player?.release()
