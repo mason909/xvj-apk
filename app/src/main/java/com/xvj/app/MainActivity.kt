@@ -574,6 +574,8 @@ class MainActivity : AppCompatActivity() {
     /** MQTT 重连的排程线程：刻意与主线程分开，见 reconnectMQTT() */
     private val reconnectScheduler = Executors.newSingleThreadScheduledExecutor()
     private var statusTimerRunnable: Runnable? = null
+    /** 判活心跳的独立线程：主线程卡顿、MQTT 断线都不该让它停（见 startHeartbeat） */
+    private var heartbeatTimer: java.util.concurrent.ScheduledExecutorService? = null
 
     // 设备指纹信息
     private var deviceFingerprint: String = ""
@@ -967,6 +969,7 @@ class MainActivity : AppCompatActivity() {
         // 主进程被 lmkd 收走后，MQTT 跟着没了，远程连 reopen_desktop 都发不进来 —— 只有那个进程能救。
         markExitedFile(false)
         touchAlive()
+        startHeartbeat()
         startKeepAliveService()
         ensureDefaultHome()
         // 重建自愈只管建窗前那一刻；风暴停了如果水位还趴在红线附近，靠它兜底（见 startLowWaterWatchdog）
@@ -3097,7 +3100,7 @@ class MainActivity : AppCompatActivity() {
         statusTimerRunnable?.let { statusHandler.removeCallbacks(it) }
         statusTimerRunnable = object : Runnable {
             override fun run() {
-                // 保活信标只证明本进程活着，不与 MQTT 连通性绑定；断网不能触发 :keepalive 误复活
+                // 判活主心跳在 startHeartbeat 的独立线程里；这里顺手再碰一下只是让信标更新鲜
                 touchAlive()
                 if (mqttClient?.isConnected == true) {
                     sendStatus("online")
@@ -4617,6 +4620,8 @@ class MainActivity : AppCompatActivity() {
         dropLogoLayer(logoAux)
         // 停止定时器并发送离线状态
         stopStatusTimer()
+        heartbeatTimer?.shutdownNow()
+        heartbeatTimer = null
         try {
             mqttClient?.disconnect()
             mqttClient?.close()
@@ -8218,8 +8223,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 心跳信标：保活进程据此判断本进程是否还活着（30s 一拍，两拍没见才判死）。
-     * 写不进去不影响播放，所以失败不刷日志 —— 30s 一次会把日志撑爆。
+     * 判活心跳：独立线程 15s 碰一次信标文件。
+     *
+     * 以前只挂在主线程的 30s 状态定时器里（[startStatusTimer]），有两个坑（2026-12-02 实况）：
+     * ① 主线程一卡两分钟，:keepalive 就误判"已死"重复拉起（120s 阈值，11:50 那次就是）；
+     * ② 定时器要等 MQTT 注册成功才起，断网启动时信标一拍都不打，同样误判。
+     * 所以从进程启动就单独起一条线程，与主线程、MQTT 都解耦。写失败不影响播放，不刷日志。
+     */
+    private fun startHeartbeat() {
+        if (heartbeatTimer != null) return
+        val ex = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "xvj-heartbeat").apply { isDaemon = true }
+        }
+        ex.scheduleAtFixedRate({ touchAlive() }, 0, 15, TimeUnit.SECONDS)
+        heartbeatTimer = ex
+    }
+
+    /**
+     * 心跳信标：保活进程据此判断本进程是否还活着（15s 一拍，120s 没见才判死）。
+     * 写不进去不影响播放，所以失败不刷日志 —— 15s 一次会把日志撑爆。
      */
     private fun touchAlive() {
         try {

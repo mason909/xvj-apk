@@ -48,9 +48,12 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
         const val H = 2160
         /** 帧率告警的默认目标（HAL 没报可用范围时的兜底口径） */
         private const val DEFAULT_TARGET_FPS = 60
-        /** 重试退避：3s 起、翻倍、封顶 60s。固定 10s 死循环在 HAL 半死时会把缓冲池一轮轮耗光 */
-        private const val RETRY_BASE_MS = 3_000L
-        private const val RETRY_MAX_MS = 60_000L
+        /**
+         * 重试退避：先 0.5s、1.5s 快试两次盖住短暂信号抖动，之后 5s→10s→15s 封顶。
+         * 不能整段都用短周期：HAL 半死时每轮 open 都会在 HAL 侧留 dma-buf，打得太密会把缓冲池耗光；
+         * 也不能一上来就 3s 起步——信号只抖一下的话，画面白白多冻两秒多（2026-12-02 实况）。
+         */
+        private const val RETRY_MAX_MS = 15_000L
         private const val OPEN_TIMEOUT_MS = 8_000L
         /** 重建窗口时 attach/detach 会连成一串，攒一小会儿再重开 */
         private const val RESTART_DEBOUNCE_MS = 150L
@@ -206,7 +209,7 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
             return
         }
         val id = findHdmiCameraId() ?: run {
-            log("HDMI 输入：系统里没有可用的采集相机（无 HDMI IN，或固件没把它接进相机 HAL），${nextRetryDelayMs() / 1000} 秒后重试", "WARN")
+            log("HDMI 输入：系统里没有可用的采集相机（无 HDMI IN，或固件没把它接进相机 HAL），${retryDelayText()}后重试", "WARN")
             scheduleRetry()
             return
         }
@@ -239,7 +242,7 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
                     device = null
                     session = null
                     setStreaming(false)
-                    log("HDMI 输入：相机被断开（信号源拔线或固件收回），${nextRetryDelayMs() / 1000} 秒后重试", "WARN")
+                    log("HDMI 输入：相机被断开（信号源拔线或固件收回），${retryDelayText()}后重试", "WARN")
                     scheduleRetry()
                 }
 
@@ -250,9 +253,9 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
                     device = null
                     session = null
                     setStreaming(false)
-                    // 错误码 4 = MAX_CAMERAS_IN_USE：多半是上一轮的会话还没在 HAL 里落账，
-                    // 固定 10 秒硬撞会在半死状态下反复开会话、一轮轮耗缓冲（2026-11-23 前 73 连撞）
-                    log("HDMI 输入：相机错误码 $error，${nextRetryDelayMs() / 1000} 秒后重试（连续第 ${retryAttempt + 1} 次）", "ERROR")
+                    // 错误码 4 = ERROR_CAMERA_DEVICE：设备侧故障，台架实测多伴随 HDMI 信号源切换/休眠的流中断。
+                    // 会伴随 HAL 半死：固定短周期硬撞会在半死状态下反复开会话、一轮轮耗缓冲（2026-11-23 前 73 连撞）
+                    log("HDMI 输入：相机错误码 $error，${retryDelayText()}后重试（连续第 ${retryAttempt + 1} 次）", "ERROR")
                     scheduleRetry()
                 }
             }, handler)
@@ -417,9 +420,20 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
         handler.removeCallbacks(idleCloseRunnable)
     }
 
-    /** 下一次重试的等待：3s 起翻倍、封顶 60s（连续失败次数由 scheduleRetry 递增） */
-    private fun nextRetryDelayMs(): Long =
-        (RETRY_BASE_MS shl retryAttempt.coerceAtMost(5)).coerceAtMost(RETRY_MAX_MS)
+    /** 下一次重试的等待：0.5s→1.5s→5s→10s→15s 封顶（连续失败次数由 scheduleRetry 递增） */
+    private fun nextRetryDelayMs(): Long = when (retryAttempt) {
+        0 -> 500L
+        1 -> 1_500L
+        2 -> 5_000L
+        3 -> 10_000L
+        else -> RETRY_MAX_MS
+    }
+
+    /** 重试文案：不足 1s 用毫秒，免得日志出现「0 秒后重试」 */
+    private fun retryDelayText(): String {
+        val ms = nextRetryDelayMs()
+        return if (ms < 1_000L) "${ms}ms" else "${ms / 1_000}秒"
+    }
 
     private fun availableMemMb(): Int = try {
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -476,7 +490,7 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
     private fun setStreaming(v: Boolean) {
         if (streaming == v) return
         streaming = v
-        // 真的出流了：退避计数清零，下次故障重新从 3s 起
+        // 真的出流了：退避计数清零，下次故障重新从 0.5s 起
         if (v) retryAttempt = 0
         main.post { onStreamState?.invoke(v) }
     }
