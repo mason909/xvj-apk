@@ -25,6 +25,8 @@ const method = methodBody('applyRemoteMaterial');
 const windowOn = methodBody('materialWindowOn');
 const anyPlayerOn = methodBody('anyPlayerWindowOn');
 const playIn = methodBody('playMaterialIn');
+const advance = methodBody('advancePanelFolder');
+const playFolder = methodBody('playFolderInWindow');
 
 let passed = 0;
 function test(name, fn) {
@@ -77,6 +79,33 @@ test('all 与旧口径落地后都回成功回执', () => {
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}\s+publishAck\(cmdId, true\)/);
   assert.match(method, /playMaterialIn\(winId, file, folderKey, filename\)\s+publishAck\(cmdId, true\)/);
   assert.doesNotMatch(method, /val fallback = roots\.firstNotNullOfOrNull/);
+});
+
+test('点播把落点账落到素材那一格，共享组成员跟着基准', () => {
+  assert.match(source, /private val onDemandFolders = mutableMapOf<String, String>\(\)/);
+  assert.match(playIn, /videoSurfaces\[winId\]\?\.folderKey = folderKey/);
+  assert.match(playIn, /onDemandFolders\[winId\] = folderKey/);
+  assert.match(playIn, /winShareGroup\[winId\]\?\.let \{ grp ->\s+for \(mid in grp\.members\) if \(mid != winId\) \{/);
+  assert.match(playIn, /onDemandFolders\[mid\] = folderKey/);
+});
+
+test('切面板时这一格正在点播 → 回到本格轮播，不去 seek 单只清单', () => {
+  assert.match(advance, /if \(onDemandFolders\.containsKey\(leaderWinId\)\) \{/);
+  assert.match(advance, /正在点播，回到本格轮播/);
+  assert.ok(advance.indexOf('onDemandFolders.containsKey') < advance.indexOf('player.seekToNextMediaItem()'),
+    '点播判定必须在 seekToNextMediaItem 之前');
+  assert.match(advance, /playFolderInWindow\(leaderWinId, folderId\)\s+return/);
+});
+
+test('整格轮播一装回就清掉点播账（含跟随窗）', () => {
+  assert.match(playFolder, /videoSurfaces\[winId\]\?\.folderKey = folderId\s+onDemandFolders\.remove\(winId\)/);
+  assert.match(playFolder, /it\.folderKey = folderId\s+onDemandFolders\.remove\(mid\)/);
+  assert.match(playFolder, /onDemandFolders\.remove\(winId\)\s+return/);
+});
+
+test('窗口全拆的两处一起清点播账', () => {
+  const clears = source.match(/windowPlayers\.clear\(\)\s+videoSurfaces\.clear\(\)\s+onDemandFolders\.clear\(\)/g) || [];
+  assert.equal(clears.length, 2, 'applySceneConfigs 与 releaseAllWindows 各一处');
 });
 
 console.log(`\n${passed} 项素材点播回归全部通过`);

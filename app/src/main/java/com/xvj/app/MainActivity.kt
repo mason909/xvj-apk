@@ -647,6 +647,12 @@ class MainActivity : AppCompatActivity() {
      */
     private val videoSurfaces = mutableMapOf<String, VideoSurface>()
     /**
+     * winId -> PAD 点播占用的是哪一格（"A30"）。点播只把清单换成单只素材，
+     * 光靠 videoSurfaces.folderKey 分不出"这一格的轮播"和"这一格里点出来的一只"，
+     * 墙板重复按同一格就会去 seek 只有一只的清单（等于按了没反应）。真正的轮播一装回来就清。
+     */
+    private val onDemandFolders = mutableMapOf<String, String>()
+    /**
      * folderKey -> 同格共享解码单元（任务 #175）：以前这一格挂几扇窗就起几路解码，
      * 交接延迟与凝滞按窗数线性放大（6 扇实测散差 3.5s），而解出来的画面是一模一样的。
      * 现在 ≥2 扇同格只起一路播放器，画面由一块 GL 画布按每扇窗自己的几何画 N 遍。
@@ -2765,6 +2771,14 @@ class MainActivity : AppCompatActivity() {
      * 一格一路解码，这里只动基准窗那一只；组内其余窗跟着同一张画布。
      */
     private fun advancePanelFolder(leaderWinId: String, folderId: String, noun: String, cat: String) {
+        if (onDemandFolders.containsKey(leaderWinId)) {
+            // 这一格正被 PAD 点播占着（清单只有一只）：重复按不能去 seek 下一支，
+            // 现场看到的就是"按了没反应"。按老板 2026-12-02 定调 —— 切面板要回到相应文件夹，
+            // 所以直接把这一格的整份轮播装回来（playFolderInWindow 顺带清掉点播账）。
+            logToFile("${noun}触发 → 文件夹 $folderId 正在点播，回到本格轮播", "INFO", cat, "MATERIAL")
+            playFolderInWindow(leaderWinId, folderId)
+            return
+        }
         val player = windowPlayers[leaderWinId]
         if (player == null || player.mediaItemCount == 0) {
             // 播放器不在了（正在重建/这一格没起来）：补一次起播，别让按键变成哑的
@@ -5992,6 +6006,7 @@ class MainActivity : AppCompatActivity() {
         windowPlayers.values.forEach { it.release() }
         windowPlayers.clear()
         videoSurfaces.clear()
+        onDemandFolders.clear()
         // 共享解码单元紧跟播放器之后拆：那块 Surface 底下就是解码器正在写的纹理，先放播放器再收画布
         destroyShareGroups()
 
@@ -7542,6 +7557,7 @@ class MainActivity : AppCompatActivity() {
                 it.settings = playSettingsOf(scenes, folderId)
                 it.folderKey = grp.folderKey
             }
+            onDemandFolders.remove(winId)
             return
         }
         // 墙板整组换格（applyPanelSource 直接调这里，不经过原地闸门）：组是按格子键索引的，
@@ -7588,6 +7604,7 @@ class MainActivity : AppCompatActivity() {
         val ps = playSettingsOf(scenes, folderId)
         videoSurfaces[winId]?.settings = ps
         videoSurfaces[winId]?.folderKey = folderId
+        onDemandFolders.remove(winId)
         val listed = videos.map { MediaItem.fromUri(Uri.fromFile(it)) }
         // 不用 ExoPlayer 自带的 shuffleModeEnabled，自己洗一次并按格缓存（folderPlaylists）：
         // 洗牌结果属于"这一格"而不属于"这一路播放器"，窗口重建、切幕再切回来拿到的都是同一份次序。
@@ -7601,6 +7618,7 @@ class MainActivity : AppCompatActivity() {
             for (mid in grp.members) if (mid != winId) videoSurfaces[mid]?.let {
                 it.settings = ps
                 it.folderKey = folderId
+                onDemandFolders.remove(mid)
             }
         }
         // 这一路已经在播同一格（清单逐个对得上）→ 从当前位置接着走，不回第 1 只重头播；
@@ -7696,7 +7714,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 一扇视频窗口的画面现场。播放器实例不在这儿（唯一真值是 windowPlayers），只放试播/墙板要摸的东西。
-     * folderKey = 这扇窗此刻在播哪一格（playFolderInWindow 落的），试播认接管范围、墙板认成员都按它找人。
+     * folderKey = 这扇窗此刻在播哪一格（playFolderInWindow 与 PAD 点播都会落），试播认接管范围、墙板认成员都按它找人。
      * texture = 承载画面的那块视图：单窗是自己的 TextureView，共享解码组的成员是整组共用的 ShareCanvasView
      * （它是 TextureView 的子类，但变换长在 GL 里，不再对它 setTransform，见 refreshShareGroup）。
      */
@@ -8061,6 +8079,7 @@ class MainActivity : AppCompatActivity() {
         windowPlayers.values.forEach { it.release() }
         windowPlayers.clear()
         videoSurfaces.clear()
+        onDemandFolders.clear()
         // 共享解码单元紧跟播放器之后拆（那块 Surface 是解码器的输出端，先放播放器才谈得上收画布）
         destroyShareGroups()
         // 按实际父容器摘：副屏窗口挂在 Presentation 的根上，写死 flSurface 会漏摘
@@ -8688,7 +8707,7 @@ class MainActivity : AppCompatActivity() {
     /**
      * PAD 素材点播：每个素材目录在每块屏上各有一路解码（共享组取基准那一路），换成的单只素材。
      * target=all 时主副屏都切；main/second 只给旧版 PAD 用。
-     * 只换 playlist，不开第二路解码；切格/重建/墙板照常按 config 恢复。
+     * 只换 playlist，不开第二路解码；落点账记到点播那一格，切格/重建/墙板照常按 config 恢复成本格轮播。
      */
     private fun applyRemoteMaterial(folderKey: String, filename: String, target: String, cmdId: String) {
         if (exited) {
@@ -8760,12 +8779,21 @@ class MainActivity : AppCompatActivity() {
     private fun playMaterialIn(winId: String, file: File, folderKey: String, filename: String) {
         val player = windowPlayers[winId] ?: return
         val screen = if (rootOfWinView(winId) === flSurface) "主屏" else "副屏"
-        // 单只素材用 OFF/ONE 才能"播完停住/循环"；墙上切格会把 playlist 整套换掉，自然退出点播
+        // 单只素材用 OFF/ONE 才能"播完停住/循环"；切面板把整格轮播换回来，自然退出点播
         player.repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
         player.setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
         player.setPlaybackSpeed(fxSpeedRate)
         player.prepare()
         player.playWhenReady = true
+        // 落点账跟着实际画面走：这一窗此刻属于点播那一格，墙板才知道按下来该回哪一格
+        videoSurfaces[winId]?.folderKey = folderKey
+        onDemandFolders[winId] = folderKey
+        winShareGroup[winId]?.let { grp ->
+            for (mid in grp.members) if (mid != winId) {
+                videoSurfaces[mid]?.folderKey = folderKey
+                onDemandFolders[mid] = folderKey
+            }
+        }
         logToFile("素材点播：$folderKey/$filename → 窗口 $winId（$screen）",
             "INFO", "PLAYBACK", "MATERIAL")
     }
