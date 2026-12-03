@@ -1,6 +1,6 @@
 ---
 status: active
-last_verified: 2026-12-01
+last_verified: 2026-12-03
 source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 ---
 
@@ -8,7 +8,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 > 状态：活跃。最后核对：2026-12-01。
 
-2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）与闪色（STROBE_COLOR）。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
+2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）与闪色（STROBE_COLOR），2026-12-03 补派对点歌（song_play/song_control、曲库 31/32、音频分路）。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
 上层设计见 `xvj-pad/docs/architecture.md` §3/§10，DMX 特效数值见 `docs/dmx-fx-channels.md`。
 
 ## 1. 信封
@@ -53,6 +53,8 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | `pause_all` | — | 所有窗口播放器 `playWhenReady = false` | 无播放器回 `OFFLINE` |
 | `resume_all` | — | 撤远端黑幕 + 恢复所有播放器 | 黑幕被 DMX 持有回 `BUSY` |
 | `stop_all` | — | 远端黑场 alpha = 1（播放继续） | 与 PAD「全关」同义；被 DMX 持有时回 `BUSY` |
+| `song_play` | `scene` A/B、`folder` **31/32**、`material` 文件名 | 派对点歌：盒子用**带音频**的专用播放器（`buildExoPlayer(withAudio=true)`，见 §6）起这一只，并把整夹清单入队 | 31=MV（画面+声音）、32=音乐（只出声）；这两夹是 PAD 专用有声夹，与 1~30 的墙板/DMX 格子域不交叠，只经此动作的显式 folder 号到达；非 31/32 云端直接 400 |
+| `song_control` | `op` ∈ pause/resume/next/prev/stop/volume/seek、`value`（volume 0~100、seek 秒，其余忽略） | 对当前点歌播放器做传输控制 | next/prev 在入队的整夹清单里跳；seek 定位；volume 改音量；stop 收掉点歌播放器 |
 
 数值口径（`fx` 的 `value`，与 DMX 的 raw 同一套语义）：
 
@@ -95,7 +97,7 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 { "action": "fx", "kind": "STROBE", "value": 8.0 }
 ```
 
-- 只认上表 7 个动作；参数在云端先校验（scene/folder/material/window ∈ all·main·second/kind/value），非法直接 400。
+- 只认上表 9 个动作（7 个特效/素材 + 2 个点歌）；参数在云端先校验（scene/folder/material/window ∈ all·main·second/kind/value；点歌 folder ∈ 31·32、op 枚举、volume 0~100、seek ≥0），非法直接 400。
 - 房间当前执行盒必须在线，否则 503 `OFFLINE`；同一 PAD 限 45 次/秒（XY 垫 30Hz 合并后仍有余量）。
 - 云端生成 `cmd_id` 并挂起 HTTP 响应，等设备 ack（2s 超时）；回执原样带回 `{ok, err, cmd_id, rev}`，并记一条 `operation_logs.pad_command`。
 - 管理台直测可走既有 `POST /api/devices/:id/command`（`DEVICE_ACTIONS` 已加入这 7 个动作，会原样下发参数）。
@@ -115,3 +117,11 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 11. 礼物：A/B/HDMI 窗与礼物几何、crop、旋转一致；隐藏点歌窗或禁用窗后礼物同步消失；默认 crop 时整帧填满窗口（允许变形），显式 crop 时直接取景、无隐藏裁切；切格/重建/送礼后礼物仍在色彩层上方且不受 COLOR/MONO 影响，频闪亮帧和黑幕仍压住礼物。
 12. 跳动：点开看两块屏素材窗 500ms 一拍缩放、LOGO 与礼物不动；再点一下归 1.0；叠加 DMX ZOOM 时倍率相乘；持有时切幕/重建仍跳（相位重来）；断网重连后 PAD 补发 0 收层。
 13. 闪色：`fx STROBE_COLOR 2` 后按住频闪 → 亮帧是红色；`1` 变快闪黑（黑一下亮一下，不同于黑场常黑）；`0` 回白；先 `fx STROBE 8` 再由 DMX 注帧持有通道 3 → 亮帧恒白；全关再全开后闪色仍保留。
+14. 点歌（派对）：`song_play folder=31 material=<MV夹里某只>` → 盒子起**有声**专用播放器出画面+声音，整夹入队；`song_play folder=32` → 只出声；`song_control op=next/prev` 在整夹队列里跳、`volume 50` 改音量、`seek 30` 定位、`pause/resume` 暂停恢复、`stop` 收掉点歌播放器；`folder` 传 30/33 → 云端 400；心跳 `status_data.song` 带 `{folder, material, position_ms, duration_ms, playing}`，`GET /api/pad/song` 读回给 PAD 校准进度。
+
+## 6. 派对点歌与音频分路（2026-12-03 落地）
+
+- **曲库两夹**：A 幕 `folder 31=MV`（画面+声音）、`32=音乐`（只出声），是 PAD 专用有声夹。目录沿用 `materialDirOf`（sceneA/31、sceneA/32），`isSafeFolderName` 天然放行；不进素材竖轨（01~10）、不进墙板/DMX（1~30）、不进预设格（`PRESET_FOLDER_RE` 仍 01~30）。云端 `folder_names` 已放宽到 01~32，两夹可存店级名字，工作台/素材管理标签条默认兜底名 MV/音乐。
+- **音频分路（防 #348 死锁）**：全机 ExoPlayer 统一走 `buildExoPlayer(withAudio)`。默认 `false` → `noAudioRenderersFactory()`，本机不出声、彻底避开 audioserver binder 卡主线程那条 ANR 链（见 §播放器出口注释）。只有点歌两夹用 `true`：播放器整体挂到 `HandlerThread("xvj-audio", THREAD_PRIORITY_AUDIO)` 的 looper 上，渲染器与 `AudioTrack` 注册都在这条独立线程初始化，audioserver 再僵也只卡音频线程，主线程心跳/UI 不受牵连。
+- **状态回显**：点歌起播后，盒子把当前曲目塞进心跳 `status` 载荷的 `song` 字段（`xvj/device/{id}/status`，整段原文入 `devices.status_data`）；云端 `GET /api/pad/song`（Bearer PAD token）读回。**不是实时进度**——心跳 30s 一段，进度条由 PAD 本地按 `duration_ms` 推算，本端点只用于进派对页/断线重连时校准一次；设备没在播回 `song:null`。
+- **域界不交叠**：`song_play` 的 folder 硬卡 31/32，`apply_material` 仍可 1~99（含 31/32 走无声素材链）。同一物理目录两种语义：点歌动作→有声专用播放器；素材动作→并入既有无声素材窗，各走各的，互不接管。
