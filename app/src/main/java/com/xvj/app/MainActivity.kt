@@ -329,6 +329,11 @@ class MainActivity : AppCompatActivity() {
      * 表现是同步永远差一只、或试播报"本机没有这只素材"而文件明明在。
      */
     private val VIDEO_EXTS = setOf("mp4", "mkv", "avi", "mov", "webm")
+    /**
+     * 派对曲库认的音频扩展名 —— 与云端 server.js 的 AUDIO_EXT 同源：32=音乐只出声，
+     * 31=MV 走 VIDEO_EXTS。只有点歌链（songFilesOf）用得上，墙板/DMX/素材窗仍只看视频。
+     */
+    private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
     /** 兜底窗口 ID：scenes 里两幕都没有任何窗口时，applySceneConfigs 自动建这一个整屏（基准尺寸）SCENE_A 窗口*/
     private val DEFAULT_WINDOW_ID = "win_1"
     /** 窗口容器 FrameLayout（根视图）*/
@@ -414,6 +419,34 @@ class MainActivity : AppCompatActivity() {
     private val giftMain = GiftLayer()
     private val giftAux = GiftLayer()
     private val GIFT_MAX_MS = 12_000L
+
+    /**
+     * 派对点歌（song_play/song_control，契约见 docs/control-actions.md §6）：
+     * 一只带音频专用播放器（buildExoPlayer(withAudio=true)，落在 xvj-audio 线程，#348 防线），整夹队列循环。
+     * 31=MV 挂主屏点歌层出画面，32=音乐只出声不挂层。
+     * 线程口径：container/surface 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
+     * 靠 token + 引用比对作废在途回调）；active/fileName/进度快照跨线程，全部 @Volatile。
+     */
+    private class KaraokeState {
+        var container: FrameLayout? = null
+        var surface: TextureView? = null
+        @Volatile var player: ExoPlayer? = null
+        @Volatile var folderKey: String = ""
+        /** 换代计数：收播/重新起播后旧的延迟任务与回调一律作废 */
+        @Volatile var token: Int = 0
+        @Volatile var active: Boolean = false
+        @Volatile var fileName: String = ""
+        @Volatile var positionMs: Long = 0L
+        @Volatile var durationMs: Long = 0L
+        @Volatile var playing: Boolean = false
+        /** 音量偏好（0..1）：换曲不换音量，收播也不抹，下次点歌接着用 */
+        @Volatile var volume: Float = 1f
+    }
+
+    private val karaoke = KaraokeState()
+    /** 点歌播放器绑在 xvj-audio 的 looper 上，所有播放器调用都必须经这个 Handler */
+    private val karaokeHandler by lazy { Handler(audioThread.looper) }
+    private var karaokeTick: Runnable? = null
 
     /** 命令回执去重：cmd_id -> 已发回执原文（LRU 256，见 docs/control-actions.md） */
     private val cmdAckCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
@@ -694,6 +727,7 @@ class MainActivity : AppCompatActivity() {
         /** 窗口容器内亮度遮罩视图的 tag 标识（实时更新时定位/增删遮罩） */
         const val DIM_TAG = "xvj_dim"
         const val GIFT_TAG = "xvj_gift"
+        const val KARAOKE_TAG = "xvj_karaoke"
         /**
          * 进程内当前活着的 MainActivity。系统在某些入口组合下会在同一个进程里起两个实例
          * （实例在 standard 栈时按 HOME 键会在 home 栈再起一个），两个实例各连一次 MQTT，
@@ -3096,6 +3130,17 @@ class MainActivity : AppCompatActivity() {
                         ?.firstOrNull()?.totalPss ?: 0
                     if (pssKb > 0) put("app_pss_mb", pssKb / 1024)
                 }
+                // 派对点歌回显（docs/control-actions.md §6）：没在点歌整段不带；
+                // 进度是 xvj-audio 线程 1s 一跳的快照，给 PAD 进页/重连校准用，不当实时账
+                if (karaoke.active && karaoke.folderKey.isNotEmpty()) {
+                    put("song", JSONObject().apply {
+                        put("folder", karaoke.folderKey)
+                        put("material", karaoke.fileName)
+                        put("position_ms", karaoke.positionMs)
+                        put("duration_ms", karaoke.durationMs)
+                        put("playing", karaoke.playing)
+                    })
+                }
                 put("timestamp", System.currentTimeMillis())
             }
             publishQos1(statusTopic, payload.toString().toByteArray())
@@ -3866,6 +3911,19 @@ class MainActivity : AppCompatActivity() {
                     val material = cmd.optString("material", "")
                     ackDone = true
                     mqttHandler.post { startGift(folderKey, material, cmdId) }
+                }
+                "song_play" -> {
+                    val folder = cmd.optInt("folder", 0)
+                    val folderKey = sceneFolderKey(cmd.optString("scene", "A"), folder)
+                    val material = cmd.optString("material", "")
+                    ackDone = true
+                    mqttHandler.post { startSong(folderKey, folder, material, cmdId) }
+                }
+                "song_control" -> {
+                    val op = cmd.optString("op", "").lowercase()
+                    val value = cmd.optDouble("value", Double.NaN)
+                    ackDone = true
+                    mqttHandler.post { controlSong(op, value, cmdId) }
                 }
                 "pause_all" -> {
                     ackDone = true
@@ -8126,6 +8184,8 @@ class MainActivity : AppCompatActivity() {
     private fun releaseAllWindows() {
         // 礼物层自带独立解码器：随窗口一起收，收完再依次放素材窗
         stopAllGifts()
+        // 点歌层同理：退出/停播/释放窗口一并收掉（点歌是全机唯一出声源，收干净不留尾音）
+        stopKaraoke()
         // 同 applySceneConfigs：先清试播账，再放播放器（否则看门狗/回调会对着已释放实例恢复）
         abortAllPreviews("窗口全部释放")
         windowPlayers.values.forEach { it.release() }
@@ -8654,6 +8714,8 @@ class MainActivity : AppCompatActivity() {
         fxColorAux?.bringToFront()
         giftMain.container?.bringToFront()
         giftAux.container?.bringToFront()
+        // 点歌 MV 层在礼物之上、频闪亮帧之下：频闪和黑幕始终压得住点歌画面
+        karaoke.container?.bringToFront()
         fxStrobeMain?.bringToFront()
         fxStrobeAux?.bringToFront()
         panelBlackout?.bringToFront()
@@ -8997,7 +9059,9 @@ class MainActivity : AppCompatActivity() {
             val members = giftWindowMembers(root, scenes)
             if (members.isEmpty()) stopGiftOn(root, layer) else applyGiftMembers(root, layer, members)
         }
-        if (giftMain.player != null || giftAux.player != null) restackFxLayers()
+        // 点歌 MV 层跟着可见窗包络走（换格/重建后不骑在空屏上）；层还在 = MV 正在播
+        if (karaoke.container != null) attachKaraokeLayer(31)
+        if (giftMain.player != null || giftAux.player != null || karaoke.container != null) restackFxLayers()
     }
 
     private fun resumeGiftRoots(scenes: JSONObject? = appliedScenes) {
@@ -9097,6 +9161,268 @@ class MainActivity : AppCompatActivity() {
     private fun stopAllGifts() {
         stopGiftOn(flSurface, giftMain)
         stopGiftOn(auxRoot, giftAux)
+    }
+
+    // ---------------- 派对点歌（song_play / song_control，契约见 docs/control-actions.md §6） ----------------
+
+    /** 点歌队列 = 曲库目录里播放链认账的音视频，按文件名排序（31 出画面+声音，32 只出声） */
+    private fun songFilesOf(folderKey: String): List<File> {
+        val dir = materialDirOf(folderKey) ?: return emptyList()
+        return dir.listFiles()?.filter {
+            it.isFile && it.extension.lowercase() in (VIDEO_EXTS + AUDIO_EXTS)
+        }?.sortedBy { it.name } ?: emptyList()
+    }
+
+    /** 监听器跟播放器只挂一次；回调都在 xvj-audio 线程，只更新快照 */
+    private fun karaokeListener(p: ExoPlayer) = object : Player.Listener {
+        override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
+            if (karaoke.player !== p) return
+            karaoke.fileName = item?.localConfiguration?.uri?.lastPathSegment ?: ""
+            karaoke.positionMs = 0L
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (karaoke.player !== p) return
+            // 队列里还有下一只，播放器自己跳；这里只记账，不让一只坏文件静默吞掉
+            logToFile("点歌播放失败：${error.errorCodeName} ${error.message ?: ""}", "ERROR", "PLAYBACK", "SONG")
+        }
+    }
+
+    /** 1s 一跳的进度快照：播放器只能在 xvj-audio 线程碰，读也一样，心跳拿的是这份账 */
+    private fun armKaraokeTick() {
+        karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                val p = karaoke.player ?: return
+                karaoke.positionMs = p.currentPosition
+                val d = p.duration
+                if (d > 0) karaoke.durationMs = d
+                karaoke.playing = p.isPlaying
+                karaokeHandler.postDelayed(this, 1000L)
+            }
+        }
+        karaokeTick = r
+        karaokeHandler.postDelayed(r, 1000L)
+    }
+
+    /**
+     * MV 视频层（主线程）：31 才挂，盖主屏可见素材窗的包络矩形（与礼物同口径），没有可见窗兜底整屏；
+     * 非 31 或没有主屏根时收层，并把画面从播放器上摘掉。层级由 restackFxLayers 统一排在礼物之上、频闪之下。
+     */
+    private fun attachKaraokeLayer(folder: Int) {
+        val root = flSurface
+        if (folder != 31 || root == null || root.width <= 0) {
+            detachKaraokeLayer()
+            val p = karaoke.player
+            if (p != null) karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+            return
+        }
+        val members = giftWindowMembers(root, appliedScenes)
+        val bbox = if (members.isEmpty()) null else run {
+            var minX = members[0].left
+            var minY = members[0].top
+            var maxX = minX + members[0].width
+            var maxY = minY + members[0].height
+            for (m in members) {
+                minX = minOf(minX, m.left)
+                minY = minOf(minY, m.top)
+                maxX = maxOf(maxX, m.left + m.width)
+                maxY = maxOf(maxY, m.top + m.height)
+            }
+            intArrayOf(minX, minY, (maxX - minX).coerceAtLeast(1), (maxY - minY).coerceAtLeast(1))
+        } ?: intArrayOf(0, 0, root.width, root.height)
+        val container = karaoke.container?.takeIf { it.parent === root } ?: run {
+            detachKaraokeLayer()
+            val tv = TextureView(this)
+            tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    val p = karaoke.player ?: return
+                    karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(Surface(st)) }
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    val p = karaoke.player ?: return true
+                    karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+                    return true
+                }
+            }
+            val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
+            c.addView(tv, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            root.addView(c, FrameLayout.LayoutParams(1, 1).apply { gravity = Gravity.TOP or Gravity.START })
+            karaoke.container = c
+            karaoke.surface = tv
+            c
+        }
+        val params = container.layoutParams as FrameLayout.LayoutParams
+        params.leftMargin = bbox[0]
+        params.topMargin = bbox[1]
+        params.width = bbox[2]
+        params.height = bbox[3]
+        params.gravity = Gravity.TOP or Gravity.START
+        container.layoutParams = params
+        restackFxLayers()
+    }
+
+    private fun detachKaraokeLayer() {
+        karaoke.surface?.surfaceTextureListener = null
+        karaoke.surface = null
+        karaoke.container?.let { ((it.parent as? ViewGroup) ?: flSurface)?.removeView(it) }
+        karaoke.container = null
+    }
+
+    /** PAD 点歌起播（主线程）：整夹入队后全部播放器调用转 xvj-audio 线程落地，成功才回执 */
+    private fun startSong(folderKey: String, folder: Int, filename: String, cmdId: String) {
+        if (exited) {
+            publishAck(cmdId, false, "OFFLINE")
+            return
+        }
+        if (folder != 31 && folder != 32) {
+            logToFile("点歌被拒：folder=$folder 不在曲库（31/32）", "WARN", "PLAYBACK", "SONG")
+            publishAck(cmdId, false, "CONFLICT")
+            return
+        }
+        val queue = songFilesOf(folderKey)
+        val idx = queue.indexOfFirst { it.name == filename }
+        if (idx < 0) {
+            logToFile("点歌起播失败：$folderKey 里没有 $filename（本机 ${queue.size} 只）", "WARN", "PLAYBACK", "SONG")
+            publishAck(cmdId, false, "CONFLICT")
+            return
+        }
+        karaoke.folderKey = folderKey
+        attachKaraokeLayer(folder)
+        val items = queue.map { MediaItem.fromUri(Uri.fromFile(it)) }
+        val texture = karaoke.surface?.surfaceTexture
+        // 连点场景：stop 可能已在这条命令进队后才被处理，token 不一致就不能再把它播回来
+        val token = karaoke.token
+        karaokeHandler.post {
+            if (token != karaoke.token) {
+                logToFile("点歌作废：起播落地前收播已生效（$folderKey/$filename）", "INFO", "PLAYBACK", "SONG")
+                publishAck(cmdId, false, "CONFLICT")
+                return@post
+            }
+            val p = karaoke.player ?: buildExoPlayer(withAudio = true).also { np ->
+                karaoke.player = np
+                np.addListener(karaokeListener(np))
+            }
+            p.repeatMode = Player.REPEAT_MODE_ALL
+            p.volume = karaoke.volume
+            p.setMediaItems(items)
+            p.seekTo(idx.toLong(), 0L)
+            p.prepare()
+            p.playWhenReady = true
+            if (texture != null) p.setVideoSurface(Surface(texture))
+            if (token != karaoke.token) {
+                // 起播途中收播已生效：就地放掉，不留 active 残账
+                runCatching { p.release() }
+                if (karaoke.player === p) karaoke.player = null
+                logToFile("点歌作废：起播途中收播已生效（$folderKey/$filename）", "INFO", "PLAYBACK", "SONG")
+                publishAck(cmdId, false, "CONFLICT")
+                return@post
+            }
+            karaoke.fileName = queue[idx].name
+            karaoke.positionMs = 0L
+            karaoke.durationMs = 0L
+            karaoke.playing = true
+            karaoke.active = true
+            armKaraokeTick()
+            logToFile("点歌起播：$folderKey/${queue[idx].name}（整夹 ${queue.size} 只，第 ${idx + 1} 首）",
+                "INFO", "PLAYBACK", "SONG")
+            publishAck(cmdId, true)
+        }
+    }
+
+    /** 点歌传输控制（主线程入口）：pause/resume/next/prev/volume/seek 转 xvj-audio 线程落地后回执；stop 主线程直接收 */
+    private fun controlSong(op: String, value: Double, cmdId: String) {
+        if (exited) {
+            publishAck(cmdId, false, "OFFLINE")
+            return
+        }
+        if (!karaoke.active) {
+            logToFile("点歌控制被拒：当前没有在播的点歌（op=$op）", "WARN", "PLAYBACK", "SONG")
+            publishAck(cmdId, false, "OFFLINE")
+            return
+        }
+        if (op == "stop") {
+            stopKaraoke()
+            logToFile("点歌收播（song_control stop）", "INFO", "PLAYBACK", "SONG")
+            publishAck(cmdId, true)
+            return
+        }
+        // 同 startSong：收播先到就先作废，别让控制命令把已收的播回来
+        val token = karaoke.token
+        karaokeHandler.post {
+            if (token != karaoke.token) {
+                publishAck(cmdId, false, "OFFLINE")
+                return@post
+            }
+            val p = karaoke.player
+            if (p == null) {
+                publishAck(cmdId, false, "OFFLINE")
+                return@post
+            }
+            when (op) {
+                "pause" -> {
+                    p.playWhenReady = false
+                    karaoke.playing = false
+                    karaoke.positionMs = p.currentPosition
+                }
+                "resume" -> {
+                    p.playWhenReady = true
+                    p.play()
+                    karaoke.playing = true
+                }
+                "next" -> if (p.hasNextMediaItem()) p.seekToNextMediaItem() else p.seekTo(0L, 0L)
+                "prev" -> if (p.hasPreviousMediaItem()) p.seekToPreviousMediaItem()
+                          else p.seekTo((p.mediaItemCount - 1).coerceAtLeast(0).toLong(), 0L)
+                "volume" -> {
+                    if (value.isNaN()) {
+                        publishAck(cmdId, false, "CONFLICT")
+                        return@post
+                    }
+                    val v = (value / 100.0).toFloat().coerceIn(0f, 1f)
+                    karaoke.volume = v
+                    p.volume = v
+                }
+                "seek" -> {
+                    if (value.isNaN()) {
+                        publishAck(cmdId, false, "CONFLICT")
+                        return@post
+                    }
+                    val d = p.duration
+                    val ms = (value * 1000.0).toLong().coerceIn(0L, if (d > 0) d else Long.MAX_VALUE)
+                    p.seekTo(ms)
+                    karaoke.positionMs = ms
+                }
+                else -> {
+                    logToFile("点歌控制被拒：未知 op=$op", "WARN", "PLAYBACK", "SONG")
+                    publishAck(cmdId, false, "CONFLICT")
+                    return@post
+                }
+            }
+            logToFile("点歌控制：$op${if (op == "volume" || op == "seek") " $value" else ""}", "INFO", "PLAYBACK", "SONG")
+            publishAck(cmdId, true)
+        }
+    }
+
+    /** 收掉点歌（主线程调用）：作废快照、摘 MV 层；播放器 release 转 xvj-audio 线程，主线程不等它 */
+    private fun stopKaraoke() {
+        karaoke.token++
+        karaoke.active = false
+        karaoke.playing = false
+        karaoke.fileName = ""
+        karaoke.positionMs = 0L
+        karaoke.durationMs = 0L
+        karaoke.folderKey = ""
+        detachKaraokeLayer()
+        karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
+        karaokeTick = null
+        val p = karaoke.player
+        karaoke.player = null
+        if (p != null) karaokeHandler.post { runCatching { p.release() } }
     }
 
     // ---------------- 命令回执 ----------------
