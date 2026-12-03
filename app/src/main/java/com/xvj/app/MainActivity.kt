@@ -154,6 +154,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
@@ -7391,11 +7392,17 @@ class MainActivity : AppCompatActivity() {
 
     /** 只记一次：每个窗口都建播放器，逐窗刷这条日志会把 xvj.log 冲花 */
     @Volatile private var audioDisabledLogged = false
+    @Volatile private var audioEnabledLogged = false
+
+    /** 带音频的播放器共用这一条独立线程：见 buildExoPlayer 的 withAudio 说明 */
+    private val audioThread: HandlerThread by lazy {
+        HandlerThread("xvj-audio", Process.THREAD_PRIORITY_AUDIO).apply { start() }
+    }
 
     /**
-     * 本机所有 ExoPlayer 的统一出口：不装音频渲染器 + 收紧缓冲。
+     * 本机所有 ExoPlayer 的统一出口：默认不装音频渲染器 + 收紧缓冲。
      *
-     * 【为什么掐掉音频】#348 装机体硬挂的那条链子（ANR trace + audioserver native 栈取证）：
+     * 【为什么默认掐掉音频】#348 装机体硬挂的那条链子（ANR trace + audioserver native 栈取证）：
      * 资源吃紧 → 某只素材的 AAC 音轨报 ERROR_CODE_DECODING_FAILED → 换片凝滞 15s、HDMI 出帧塌到 0.6fps
      * → audioserver 主线程死在 TimeCheck::TimeCheckThread::startMonitoring 的互斥上
      * → Media3 建播放器时主线程走进 AudioPortEventHandler.init → registerClient 等 binder
@@ -7403,16 +7410,27 @@ class MainActivity : AppCompatActivity() {
      * VJ 盒子本身不出声（声音走点歌机/外接 PA），音轨对出画面没有任何贡献，却带来两条硬依赖：
      * 解码 AAC（上面那类错误）和 AudioManager 的 binder 调用（audioserver 一僵，主线程跟着僵）。
      * 掐掉后这两类风险直接归零，播放器也不再因音轨解不开而整路停摆。
+     *
+     * 【withAudio=true 只在派对曲库（MV / 音乐两夹）用】这两夹是唯一要出声的素材，其余一律保持无声。
+     * 关键是把播放器建到 audioThread 上：ExoPlayer 的渲染器（含 MediaCodecAudioRenderer 起 AudioTrack、
+     * AudioPortEventHandler.init → registerClient 那次 binder）都在播放器的应用线程上初始化，
+     * 换到独立线程后，即便 audioserver 再僵，卡的也只是这条音频线程，主线程心跳/UI 不受牵连。
      */
-    private fun buildExoPlayer(): ExoPlayer {
-        if (!audioDisabledLogged) {
+    private fun buildExoPlayer(withAudio: Boolean = false): ExoPlayer {
+        if (!withAudio && !audioDisabledLogged) {
             audioDisabledLogged = true
             logToFile("播放器：已禁用音频渲染器（本机不出声，规避 audioserver 死锁拖死主线程）", "INFO", "PLAYBACK", "AUDIO")
         }
-        return ExoPlayer.Builder(this)
-            .setRenderersFactory(noAudioRenderersFactory())
-            .setLoadControl(localBufferLoadControl())
-            .build()
+        if (withAudio && !audioEnabledLogged) {
+            audioEnabledLogged = true
+            logToFile("播放器：派对曲库启用音频，渲染器建在 xvj-audio 独立线程（audioserver 卡顿不波及主线程）", "INFO", "PLAYBACK", "AUDIO")
+        }
+        val builder = ExoPlayer.Builder(this).setLoadControl(localBufferLoadControl())
+        return if (withAudio) {
+            builder.setLooper(audioThread.looper).build()
+        } else {
+            builder.setRenderersFactory(noAudioRenderersFactory()).build()
+        }
     }
 
     /**

@@ -75,9 +75,10 @@ test('换片只在拿到播放器后进行，日志带实际窗口与屏', () =>
   assert.match(playIn, /窗口 \$winId（\$screen）/);
 });
 
-test('all 与旧口径落地后都回成功回执', () => {
-  assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}\s+publishAck\(cmdId, true\)/);
-  assert.match(method, /playMaterialIn\(winId, file, folderKey, filename\)\s+publishAck\(cmdId, true\)/);
+test('all 与旧口径落地后都先同步该夹点歌窗配置再回成功回执', () => {
+  const gap = '(?:\\s|\\/\\/[^\\n]*)*';
+  assert.match(method, new RegExp(`picks\\.forEach \\{ playMaterialIn\\(it, file, folderKey, filename\\) \\}${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}publishAck\\(cmdId, true\\)`));
+  assert.match(method, new RegExp(`playMaterialIn\\(winId, file, folderKey, filename\\)${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}publishAck\\(cmdId, true\\)`));
   assert.doesNotMatch(method, /val fallback = roots\.firstNotNullOfOrNull/);
 });
 

@@ -175,4 +175,13 @@ test('起播不再先全清礼物层，只收掉起不来（没有素材窗）�
   assert.match(startGift, /if \(!aux && giftAux\.player != null\) stopGiftOn\(auxRoot, giftAux\)/);
 });
 
+test('音频分路：默认仍全无声，派对曲库播放器落 xvj-audio 独立线程（#348 防线）', () => {
+  const build = method('buildExoPlayer');
+  assert.match(main, /import android\.os\.Process/);
+  assert.match(main, /HandlerThread\("xvj-audio", Process\.THREAD_PRIORITY_AUDIO\)/);
+  assert.match(main, /private fun buildExoPlayer\(withAudio: Boolean = false\): ExoPlayer/);
+  assert.match(build, /builder\.setLooper\(audioThread\.looper\)\.build\(\)/);
+  assert.match(build, /builder\.setRenderersFactory\(noAudioRenderersFactory\(\)\)\.build\(\)/);
+});
+
 console.log(`gift regression selftest: ${checks} checks passed`);
