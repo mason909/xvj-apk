@@ -8806,6 +8806,9 @@ class MainActivity : AppCompatActivity() {
                 logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
             }
             picks.forEach { playMaterialIn(it, file, folderKey, filename) }
+            // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
+            // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
+            applyHdmiVisibility(appliedScenes, listOf(folderKey))
             publishAck(cmdId, true)
             return
         }
@@ -8825,6 +8828,7 @@ class MainActivity : AppCompatActivity() {
                 "INFO", "PLAYBACK", "MATERIAL")
         }
         playMaterialIn(winId, file, folderKey, filename)
+        applyHdmiVisibility(appliedScenes, listOf(folderKey))
         publishAck(cmdId, true)
     }
 
