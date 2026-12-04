@@ -59,7 +59,7 @@ test('整夹入队：队列 = 曲库目录音视频按名排序，点歌文件�
   assert.match(songFiles, /sortedBy \{ it\.name \}/);
   assert.match(startSong, /queue\.indexOfFirst \{ it\.name == filename \}/);
   assert.match(startSong, /p\.setMediaItems\(items\)/);
-  assert.match(startSong, /p\.seekTo\(idx\.toLong\(\), 0L\)/);
+  assert.match(startSong, /p\.seekTo\(idx, 0L\)/);
   assert.match(startSong, /p\.repeatMode = Player\.REPEAT_MODE_ALL/);
   assert.match(main, /private val AUDIO_EXTS = setOf\("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"\)/);
 });

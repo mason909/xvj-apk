@@ -5532,7 +5532,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** API 26 以下没有 forcibly 接口，只能退回原 destroy 语义。 */
-    private fun destroyRootProcess(proc: Process) {
+    private fun destroyRootProcess(proc: java.lang.Process) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) proc.destroyForcibly() else proc.destroy()
         } catch (e: Exception) {}
@@ -5754,14 +5754,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** API 24/25 没有 destroyForcibly，退回 destroy + 关流；API 26+ 必须强制回收。 */
-    private fun destroyCaptureProcess(proc: Process) {
+    private fun destroyCaptureProcess(proc: java.lang.Process) {
         try { proc.destroy() } catch (e: Exception) {}
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try { proc.destroyForcibly() } catch (e: Exception) {}
         }
     }
 
-    private fun closeCaptureStreams(proc: Process) {
+    private fun closeCaptureStreams(proc: java.lang.Process) {
         try { proc.inputStream.close() } catch (e: Exception) {}
         try { proc.errorStream.close() } catch (e: Exception) {}
         try { proc.outputStream.close() } catch (e: Exception) {}
@@ -9218,7 +9218,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val members = giftWindowMembers(root, appliedScenes)
-        val bbox = if (members.isEmpty()) null else run {
+        val bbox = (if (members.isEmpty()) null else run {
             var minX = members[0].left
             var minY = members[0].top
             var maxX = minX + members[0].width
@@ -9230,7 +9230,7 @@ class MainActivity : AppCompatActivity() {
                 maxY = maxOf(maxY, m.top + m.height)
             }
             intArrayOf(minX, minY, (maxX - minX).coerceAtLeast(1), (maxY - minY).coerceAtLeast(1))
-        } ?: intArrayOf(0, 0, root.width, root.height)
+        }) ?: intArrayOf(0, 0, root.width, root.height)
         val container = karaoke.container?.takeIf { it.parent === root } ?: run {
             detachKaraokeLayer()
             val tv = TextureView(this)
@@ -9311,7 +9311,7 @@ class MainActivity : AppCompatActivity() {
             p.repeatMode = Player.REPEAT_MODE_ALL
             p.volume = karaoke.volume
             p.setMediaItems(items)
-            p.seekTo(idx.toLong(), 0L)
+            p.seekTo(idx, 0L)
             p.prepare()
             p.playWhenReady = true
             if (texture != null) p.setVideoSurface(Surface(texture))
@@ -9375,9 +9375,9 @@ class MainActivity : AppCompatActivity() {
                     p.play()
                     karaoke.playing = true
                 }
-                "next" -> if (p.hasNextMediaItem()) p.seekToNextMediaItem() else p.seekTo(0L, 0L)
+                "next" -> if (p.hasNextMediaItem()) p.seekToNextMediaItem() else p.seekTo(0, 0L)
                 "prev" -> if (p.hasPreviousMediaItem()) p.seekToPreviousMediaItem()
-                          else p.seekTo((p.mediaItemCount - 1).coerceAtLeast(0).toLong(), 0L)
+                          else p.seekTo((p.mediaItemCount - 1).coerceAtLeast(0), 0L)
                 "volume" -> {
                     if (value.isNaN()) {
                         publishAck(cmdId, false, "CONFLICT")
