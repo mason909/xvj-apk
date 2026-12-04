@@ -54,7 +54,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | `resume_all` | — | 撤远端黑幕 + 恢复所有播放器 | 黑幕被 DMX 持有回 `BUSY` |
 | `stop_all` | — | 远端黑场 alpha = 1（播放继续） | 与 PAD「全关」同义；被 DMX 持有时回 `BUSY` |
 | `song_play` | `scene` A/B、`folder` **31~35**、`material` 文件名、`queue` 文件名数组（可选，≤500） | 派对点歌：盒子用**带音频**的专用播放器（`buildExoPlayer(withAudio=true)`，见 §6）起这一只，并按 `queue` 的顺序入队；队列与本机一只都对不上才退回整夹按名排序 | 31~35 = 五大板块（MTV/前场/中场/后场/定制），是 PAD 专用有声夹，与 1~30 的墙板/DMX 格子域不交叠，只经此动作的显式 folder 号到达；非 31~35 云端直接 400。**出不出画面只看扩展名**：视频挂 MV 层（画面+声音），音频只出声 |
-| `song_control` | `op` ∈ pause/resume/next/prev/stop/volume/seek/loop、`value`（volume 0~100、seek 秒、loop 0/1，其余忽略） | 对当前点歌播放器做传输控制 | next/prev 在入队的清单里跳；seek 定位；volume 改音量；loop 改单曲循环（1=这支反复播，0=整夹连播播完接下一支）；stop 收掉点歌播放器 |
+| `song_control` | `op` ∈ pause/resume/next/prev/stop/volume/seek/loop、`value`（volume 0~100、seek 秒、loop 0/1，其余忽略） | 对当前点歌播放器做传输控制 | next/prev 在入队的清单里跳；seek 定位（上界钳到片尾前 1ms，贴 EOF 解码器不再出帧＝画面看着定格）；volume 改音量；loop 改单曲循环（1=这支反复播，0=整夹连播播完接下一支）；stop 收掉点歌播放器。MV 层另有定格看护：视频在播却连续 3s 无新帧上屏，先重挂画面再按当前位置关键帧重解，两档用尽只记一次账（快退/快进后定格之防） |
 
 数值口径（`fx` 的 `value`，与 DMX 的 raw 同一套语义）：
 

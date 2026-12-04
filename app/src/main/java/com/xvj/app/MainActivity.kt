@@ -445,6 +445,12 @@ class MainActivity : AppCompatActivity() {
         @Volatile var loop: Boolean = false
         /** 当前这支是否出画面（视频扩展名）：主线程读写，换曲时跟着 fileName 一起翻 */
         @Volatile var videoOn: Boolean = false
+        /** 最近一帧 MV 上屏的时刻（主线程写、xvj-audio 读）：定格检测的锚 */
+        @Volatile var frameAt: Long = 0L
+        /** 定格自愈档位：0=没动过手，出帧即归零；两档用尽后停在 3 只记账不再折腾 */
+        @Volatile var healStep: Int = 0
+        /** 上一次自愈动作的时刻：给上一档留出见效时间，别一秒连开三枪 */
+        @Volatile var healAt: Long = 0L
     }
 
     private val karaoke = KaraokeState()
@@ -732,6 +738,8 @@ class MainActivity : AppCompatActivity() {
         const val DIM_TAG = "xvj_dim"
         const val GIFT_TAG = "xvj_gift"
         const val KARAOKE_TAG = "xvj_karaoke"
+        /** MV 定格看护阈值：视频在播却连续这么久没有新帧上屏，就按解码卡住处理 */
+        private const val KARAOKE_STALL_MS = 3000L
         /** 派对曲库夹编号（31~35 = MTV/前场/中场/后场/定制），与服务端 PAD_SONG_FOLDERS 同口径 */
         val SONG_FOLDERS = setOf("31", "32", "33", "34", "35")
         /**
@@ -9229,6 +9237,8 @@ class MainActivity : AppCompatActivity() {
             karaoke.fileName = name
             karaoke.positionMs = 0L
             karaoke.durationMs = 0L
+            karaoke.frameAt = SystemClock.elapsedRealtime()
+            karaoke.healStep = 0
             // 一个夹里视频音频可能混着放，画面层按这一支的扩展名翻
             val video = isKaraokeVideo(name)
             if (video != karaoke.videoOn) {
@@ -9240,6 +9250,7 @@ class MainActivity : AppCompatActivity() {
         override fun onPlaybackStateChanged(state: Int) {
             if (karaoke.player !== p || state != Player.STATE_ENDED) return
             // 兜底：连播/单曲循环都让队列见底不了，真到 ENDED 只可能是清单空了或播放器坏了，账要清干净
+            logToFile("点歌收播（播放队列见底 STATE_ENDED）", "INFO", "PLAYBACK", "SONG")
             karaoke.playing = false
             runOnUiThread { if (karaoke.active) stopKaraoke() }
         }
@@ -9256,16 +9267,59 @@ class MainActivity : AppCompatActivity() {
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         val r = object : Runnable {
             override fun run() {
-                val p = karaoke.player ?: return
+                val p = karaoke.player
+                if (p == null) {
+                    // 起播前有一小段空窗，心跳不能因为这一跳没人就永久断掉；收播时 stopKaraoke 会摘掉这个回调
+                    if (karaoke.active) karaokeHandler.postDelayed(this, 1000L)
+                    return
+                }
                 karaoke.positionMs = p.currentPosition
                 val d = p.duration
                 if (d > 0) karaoke.durationMs = d
                 karaoke.playing = p.isPlaying
+                healKaraokeStall(p)
                 karaokeHandler.postDelayed(this, 1000L)
             }
         }
         karaokeTick = r
         karaokeHandler.postDelayed(r, 1000L)
+    }
+
+    /**
+     * MV 定格看护（xvj-audio 线程）：视频在播、连续 KARAOKE_STALL_MS 却没有新帧上屏，就是解码侧卡住画面定格。
+     * 两档递进——先重挂画面让解码器换一块 Surface 重新出帧，再按当前位置强制作一次关键帧 seek 重解；
+     * 两档用尽仍未出帧只记一次账，真出帧时 onSurfaceTextureUpdated 把档位翻回 0。
+     */
+    private fun healKaraokeStall(p: ExoPlayer) {
+        if (!karaoke.videoOn || karaoke.surface == null || !p.isPlaying) return
+        val now = SystemClock.elapsedRealtime()
+        val stalled = now - karaoke.frameAt
+        if (stalled < KARAOKE_STALL_MS) {
+            karaoke.healStep = 0
+            return
+        }
+        if (now - karaoke.healAt < KARAOKE_STALL_MS) return   // 上一档刚出手，先给它时间见效
+        val step = karaoke.healStep
+        if (step >= 2) {
+            if (step == 2) {
+                karaoke.healStep = 3
+                logToFile("MV 定格 ${stalled}ms：重挂与重解两档用尽仍未出帧", "ERROR", "PLAYBACK", "SONG")
+            }
+            return
+        }
+        karaoke.healAt = now
+        karaoke.healStep = step + 1
+        if (step == 0) {
+            val st = karaoke.surface?.surfaceTexture
+            if (st != null) {
+                p.setVideoSurface(null)
+                p.setVideoSurface(Surface(st))
+            }
+            logToFile("MV 定格 ${stalled}ms：重挂画面自愈", "WARN", "PLAYBACK", "SONG")
+        } else {
+            p.seekTo(p.currentPosition)
+            logToFile("MV 定格 ${stalled}ms：关键帧重解自愈", "WARN", "PLAYBACK", "SONG")
+        }
     }
 
     /**
@@ -9300,12 +9354,18 @@ class MainActivity : AppCompatActivity() {
             val tv = TextureView(this)
             tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    karaoke.frameAt = SystemClock.elapsedRealtime()
+                    karaoke.healStep = 0
                     val p = karaoke.player ?: return
                     karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(Surface(st)) }
                 }
 
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                    // 解码器真送了一帧上屏，定格账就此翻篇
+                    karaoke.frameAt = SystemClock.elapsedRealtime()
+                    karaoke.healStep = 0
+                }
 
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     val p = karaoke.player ?: return true
@@ -9360,6 +9420,8 @@ class MainActivity : AppCompatActivity() {
         }
         karaoke.folderKey = folderKey
         karaoke.videoOn = isKaraokeVideo(queue[idx].name)
+        karaoke.frameAt = SystemClock.elapsedRealtime()
+        karaoke.healStep = 0
         attachKaraokeLayer(karaoke.videoOn)
         val items = queue.map { MediaItem.fromUri(Uri.fromFile(it)) }
         val texture = karaoke.surface?.surfaceTexture
@@ -9460,7 +9522,8 @@ class MainActivity : AppCompatActivity() {
                         return@post
                     }
                     val d = p.duration
-                    val ms = (value * 1000.0).toLong().coerceIn(0L, if (d > 0) d else Long.MAX_VALUE)
+                    // 上界留 1ms：贴到片尾就是 EOF，解码器不再出帧，画面看着像卡住
+                    val ms = (value * 1000.0).toLong().coerceIn(0L, if (d > 0) d - 1L else Long.MAX_VALUE)
                     p.seekTo(ms)
                     karaoke.positionMs = ms
                 }
@@ -9494,6 +9557,8 @@ class MainActivity : AppCompatActivity() {
         karaoke.durationMs = 0L
         karaoke.folderKey = ""
         karaoke.videoOn = false
+        karaoke.frameAt = 0L
+        karaoke.healStep = 0
         detachKaraokeLayer()
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         karaokeTick = null

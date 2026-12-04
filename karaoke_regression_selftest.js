@@ -3,7 +3,8 @@
 // 一次性自检：派对点歌（song_play/song_control）设备侧实现（docs/control-actions.md §6）。
 // 盯五件事：① folder 硬卡 31~35（五大板块）且队列按 PAD 传的顺序入队；② 有声播放器只在 xvj-audio 线程被碰（#348 防线）；
 // ③ MV 层按扩展名挂（视频出画面、音频只出声），排在礼物之上频闪之下，收播/释放窗口一并收干净；
-// ④ 单曲循环开关落地：1=这支反复播，0=整夹连播（播完一律接下一支，没有播完即收）；⑤ 心跳 song 快照字段齐全。
+// ④ 单曲循环开关落地：1=这支反复播，0=整夹连播（播完一律接下一支，没有播完即收）；⑤ 心跳 song 快照字段齐全；
+// ⑥ MV 定格看护：seek 不贴 EOF，视频在播却无新帧时递进自愈（快退/快进后画面定格之防）。
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -45,6 +46,8 @@ const status = method('sendStatus');
 const release = method('releaseAllWindows');
 const refresh = method('refreshGiftLayout');
 const songFiles = method('songFilesOf');
+const heal = method('healKaraokeStall');
+const tick = method('armKaraokeTick');
 
 test('命令分发：song_play/song_control 都挂 ackDone 并转主线程处理，点歌还带上 PAD 的队列序', () => {
   assert.match(dispatch, /^"song_play" -> \{[\s\S]*ackDone = true[\s\S]*mqttHandler\.post \{ startSong\(/);
@@ -102,12 +105,12 @@ test('层级：点歌层在礼物之上、频闪亮帧之下（黑幕始终压�
   assert.ok(giftAt >= 0 && karaAt > giftAt && strobeAt > karaAt, 'restackFxLayers 里 karaoke 顺序不对');
 });
 
-test('控制枚举齐全：pause/resume/next/prev/volume/seek/loop 全在，stop 走收播；volume 0~100、seek 秒→毫秒夹时长', () => {
+test('控制枚举齐全：pause/resume/next/prev/volume/seek/loop 全在，stop 走收播；volume 0~100、seek 秒→毫秒夹时长（上界留 1ms 不贴 EOF）', () => {
   ['"pause"', '"resume"', '"next"', '"prev"', '"volume"', '"seek"', '"loop"'].forEach(op =>
     assert.match(controlSong, new RegExp(`${op} ->`)));
   assert.match(controlSong, /if \(op == "stop"\) \{[\s\S]*stopKaraoke\(\)/);
   assert.match(controlSong, /\(value \/ 100\.0\)\.toFloat\(\)\.coerceIn\(0f, 1f\)/);
-  assert.match(controlSong, /\(value \* 1000\.0\)\.toLong\(\)\.coerceIn\(0L, if \(d > 0\) d else Long\.MAX_VALUE\)/);
+  assert.match(controlSong, /\(value \* 1000\.0\)\.toLong\(\)\.coerceIn\(0L, if \(d > 0\) d - 1L else Long\.MAX_VALUE\)/);
   assert.match(controlSong, /p\.hasNextMediaItem\(\)[\s\S]*p\.hasPreviousMediaItem\(\)/);
 });
 
@@ -179,6 +182,39 @@ test('曲库进同步漏斗：对账扫到 35、清理按夹取音视频口径�
   // 目录预建也要跟着铺到 35，否则新机首启时 33~35 是空路径
   assert.match(method('createMaterialFolders'), /for \(i in 1\.\.35\) \{[\s\S]*for \(i in 1\.\.35\) \{/);
   assert.equal((main.match(/for \(i in 1\.\.32\) \{/g) || []).length, 0);
+});
+
+test('MV 定格看护：视频在播却连续 3s 没有新帧上屏 → 先重挂画面、再按当前位置关键帧重解，出帧即归零', () => {
+  assert.match(main, /private const val KARAOKE_STALL_MS = 3000L/);
+  assert.match(main, /@Volatile var frameAt: Long = 0L/);
+  assert.match(main, /@Volatile var healStep: Int = 0/);
+  assert.match(main, /@Volatile var healAt: Long = 0L/);
+  // 帧账由主线程在 onSurfaceTextureUpdated 记（原来是空壳，定格只能靠肉眼发现）
+  assert.match(main, /override fun onSurfaceTextureUpdated\(st: SurfaceTexture\) \{[\s\S]{0,200}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.healStep = 0/);
+  // 看护只在「该出画面的这支真的在播」时开口，纯点歌（音频）与暂停都不插手
+  assert.match(heal, /if \(!karaoke\.videoOn \|\| karaoke\.surface == null \|\| !p\.isPlaying\) return/);
+  assert.match(heal, /if \(stalled < KARAOKE_STALL_MS\) \{\s*\n\s*karaoke\.healStep = 0\s*\n\s*return/);
+  assert.match(heal, /if \(now - karaoke\.healAt < KARAOKE_STALL_MS\) return/);
+  assert.match(heal, /p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(Surface\(st\)\)/);
+  assert.match(heal, /p\.seekTo\(p\.currentPosition\)/);
+  // 两档用尽就停手，只记一次 ERROR，不能变成每秒折腾播放器
+  assert.match(heal, /if \(step >= 2\) \{[\s\S]*if \(step == 2\) \{[\s\S]*karaoke\.healStep = 3[\s\S]*两档用尽仍未出帧/);
+  assert.match(tick, /healKaraokeStall\(p\)/);
+});
+
+test('定格账三处复位：起播、换曲、收播都重新起表，收播后不留残账', () => {
+  assert.match(startSong, /karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
+  assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.healStep = 0/);
+  assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
+});
+
+test('心跳不会一站死掉：播放器暂时为空时只要还在点歌就继续排下一跳', () => {
+  assert.doesNotMatch(tick, /karaoke\.player \?: return/);
+  assert.match(tick, /if \(p == null\) \{[\s\S]*if \(karaoke\.active\) karaokeHandler\.postDelayed\(this, 1000L\)[\s\S]*return\n\s*\}/);
+});
+
+test('STATE_ENDED 兜底收播留账：以前静默消失，PAD 只看到点歌掉回待机', () => {
+  assert.match(listener, /state != Player\.STATE_ENDED\) return[\s\S]*logToFile\("点歌收播（播放队列见底 STATE_ENDED）"[\s\S]*runOnUiThread \{ if \(karaoke\.active\) stopKaraoke\(\) \}/);
 });
 
 console.log(`\n${checks} karaoke regression checks passed`);
