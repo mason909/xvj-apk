@@ -4299,12 +4299,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 对账单幕 30 个文件夹：映射有素材 → 比对出待下载任务、删除多余；未映射或空 → 清空本地目录
+     * 对账单幕 32 个文件夹（01..30 素材窗 + 31/32 派对曲库）：映射有素材 → 比对出待下载任务、删除多余；未映射或空 → 清空本地目录
      * @return 本幕所有文件夹凑出的下载计划（不在此处下载，交给 runDownloadPlan 统一跑进度）
      */
     private fun syncSceneFolders(scenePrefix: String, folderMappings: org.json.JSONObject, allMaterials: MutableMap<String, org.json.JSONArray>): SyncPlan {
         val plan = SyncPlan()
-        for (i in 1..30) {
+        // 1..30 是素材窗文件夹；31/32 为派对曲库（PAD 点歌，盒子本地播），同一条漏斗一起对账
+        for (i in 1..32) {
             val folderNum = String.format("%02d", i)
             val prefixedKey = scenePrefix + folderNum  // "A01", "B02"
             // 键格式兼容：统一带前缀（"A01"）；纯编号（"01"）为旧数据兜底
@@ -4315,7 +4316,7 @@ class MainActivity : AppCompatActivity() {
                 plan.obsolete.addAll(one.obsolete)
                 plan.failed += one.failed
             } else {
-                plan.obsolete.addAll(videoFilesOf(prefixedKey))
+                plan.obsolete.addAll(playableFilesOf(prefixedKey))
             }
         }
         return plan
@@ -4354,7 +4355,7 @@ class MainActivity : AppCompatActivity() {
                 // 键在、数组为空 = 云端按这些 id 查过素材表，一只都不存在（多半是素材被删了而映射还留着）。
                 // 这是明确指令，本地该文件夹就该清空。
                 Log.d(TAG, "文件夹 " + folderId + " 无云端素材")
-                plan.obsolete.addAll(videoFilesOf(folderId))
+                plan.obsolete.addAll(playableFilesOf(folderId))
                 return plan
             }
 
@@ -4373,7 +4374,7 @@ class MainActivity : AppCompatActivity() {
             if (!localFolder.exists()) localFolder.mkdirs()
 
             val localFiles = localFolder.listFiles()?.filter {
-                it.extension.lowercase() in VIDEO_EXTS
+                it.extension.lowercase() in syncExtsOf(folderId)
             } ?: emptyList()
 
             val shouldExist = mutableSetOf<String>()
@@ -4522,6 +4523,17 @@ class MainActivity : AppCompatActivity() {
     private fun videoFilesOf(folderId: String): List<File> {
         val dir = materialDirOf(folderId) ?: return emptyList()
         return dir.listFiles()?.filter { it.extension.lowercase() in VIDEO_EXTS } ?: emptyList()
+    }
+
+    /** 同步对账按夹取扩展名：31/32 是派对曲库，视频和音频都算素材；其余夹只看视频。 */
+    private fun syncExtsOf(folderId: String): Set<String> =
+        if (folderId.endsWith("31") || folderId.endsWith("32")) VIDEO_EXTS + AUDIO_EXTS else VIDEO_EXTS
+
+    /** 同步清理口径下的「本地素材」：与 syncExtsOf 同判据，防点歌夹的音频被当成杂项漏删。 */
+    private fun playableFilesOf(folderId: String): List<File> {
+        val dir = materialDirOf(folderId) ?: return emptyList()
+        val exts = syncExtsOf(folderId)
+        return dir.listFiles()?.filter { it.isFile && it.extension.lowercase() in exts } ?: emptyList()
     }
 
     /**

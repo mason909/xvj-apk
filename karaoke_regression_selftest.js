@@ -125,4 +125,15 @@ test('心跳 song 快照：active 才带，五字段与契约一致（folder/mat
   assert.match(main, /private class KaraokeState \{[\s\S]*@Volatile var player: ExoPlayer\? = null[\s\S]*@Volatile var active: Boolean = false/);
 });
 
+test('曲库进同步漏斗：对账扫到 32、清理按夹取音视频口径（CI #396 台架实测 A32 不下发之防）', () => {
+  const syncScene = method('syncSceneFolders');
+  const syncIds = method('syncFolderWithIds');
+  assert.match(syncScene, /for \(i in 1\.\.32\) \{/);
+  assert.match(syncScene, /playableFilesOf\(prefixedKey\)/);
+  assert.match(syncIds, /it\.extension\.lowercase\(\) in syncExtsOf\(folderId\)/);
+  assert.match(syncIds, /plan\.obsolete\.addAll\(playableFilesOf\(folderId\)\)/);
+  assert.match(main, /private fun syncExtsOf\(folderId: String\): Set<String> =\s*\n\s*if \(folderId\.endsWith\("31"\) \|\| folderId\.endsWith\("32"\)\) VIDEO_EXTS \+ AUDIO_EXTS else VIDEO_EXTS/);
+  assert.match(method('playableFilesOf'), /it\.isFile && it\.extension\.lowercase\(\) in exts/);
+});
+
 console.log(`\n${checks} karaoke regression checks passed`);
