@@ -1,10 +1,10 @@
 'use strict';
 
 // 一次性自检：派对点歌（song_play/song_control）设备侧实现（docs/control-actions.md §6）。
-// 盯五件事：① folder 硬卡 31~35（五大板块）且队列按 PAD 传的顺序入队；② 有声播放器只在 xvj-audio 线程被碰（#348 防线）；
+// 盯六件事：① folder 硬卡 31~35（五大板块）且队列按 PAD 传的顺序入队；② 有声播放器只在 xvj-audio 线程被碰（#348 防线）；
 // ③ MV 层按扩展名挂（视频出画面、音频只出声），排在礼物之上频闪之下，收播/释放窗口一并收干净；
 // ④ 单曲循环开关落地：1=这支反复播，0=整夹连播（播完一律接下一支，没有播完即收）；⑤ 心跳 song 快照字段齐全；
-// ⑥ MV 定格看护：seek 不贴 EOF，视频在播却无新帧时递进自愈（快退/快进后画面定格之防）。
+// ⑥ MV 定格看护：seek 不贴 EOF，视频在播却无新帧时递进自愈（首帧另给宽限，先重解后重挂）。
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -184,28 +184,33 @@ test('曲库进同步漏斗：对账扫到 35、清理按夹取音视频口径�
   assert.equal((main.match(/for \(i in 1\.\.32\) \{/g) || []).length, 0);
 });
 
-test('MV 定格看护：视频在播却连续 3s 没有新帧上屏 → 先重挂画面、再按当前位置关键帧重解，出帧即归零', () => {
+test('MV 定格看护：视频在播却连续没有新帧上屏 → 先按当前位置关键帧重解、再重挂画面，出帧即归零', () => {
   assert.match(main, /private const val KARAOKE_STALL_MS = 3000L/);
+  assert.match(main, /private const val KARAOKE_FIRST_FRAME_MS = 8000L/);
   assert.match(main, /@Volatile var frameAt: Long = 0L/);
+  assert.match(main, /@Volatile var frameSeen: Boolean = false/);
   assert.match(main, /@Volatile var healStep: Int = 0/);
   assert.match(main, /@Volatile var healAt: Long = 0L/);
-  // 帧账由主线程在 onSurfaceTextureUpdated 记（原来是空壳，定格只能靠肉眼发现）
-  assert.match(main, /override fun onSurfaceTextureUpdated\(st: SurfaceTexture\) \{[\s\S]{0,200}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.healStep = 0/);
+  // 帧账由主线程在 onSurfaceTextureUpdated 记（原来是空壳，定格只能靠肉眼发现），出帧即认为这一支已活
+  assert.match(main, /override fun onSurfaceTextureUpdated\(st: SurfaceTexture\) \{[\s\S]{0,200}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = true[\s\S]{0,120}karaoke\.healStep = 0/);
   // 看护只在「该出画面的这支真的在播」时开口，纯点歌（音频）与暂停都不插手
   assert.match(heal, /if \(!karaoke\.videoOn \|\| karaoke\.surface == null \|\| !p\.isPlaying\) return/);
-  assert.match(heal, /if \(stalled < KARAOKE_STALL_MS\) \{\s*\n\s*karaoke\.healStep = 0\s*\n\s*return/);
+  // 首帧另给宽限：台架实测冷启动首帧可超 3s（4K 素材窗与 HDMI 采集抢 VPU），别把起播判成定格
+  assert.match(heal, /if \(stalled < \(if \(karaoke\.frameSeen\) KARAOKE_STALL_MS else KARAOKE_FIRST_FRAME_MS\)\) \{\s*\n\s*karaoke\.healStep = 0\s*\n\s*return/);
   assert.match(heal, /if \(now - karaoke\.healAt < KARAOKE_STALL_MS\) return/);
-  assert.match(heal, /p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(Surface\(st\)\)/);
-  assert.match(heal, /p\.seekTo\(p\.currentPosition\)/);
+  // 台架 #400 实测：重挂 Surface 挡不住定格，按当前位置重解才救回来 ⇒ 重解在前
+  const seekFirst = heal.search(/if \(step == 0\) \{[\s\S]{0,120}p\.seekTo\(p\.currentPosition\)/);
+  const reattachSecond = heal.search(/\}\s*else \{[\s\S]{0,160}p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(Surface\(st\)\)/);
+  assert.ok(seekFirst >= 0 && reattachSecond > seekFirst, '两档顺序：先关键帧重解、后重挂画面');
   // 两档用尽就停手，只记一次 ERROR，不能变成每秒折腾播放器
   assert.match(heal, /if \(step >= 2\) \{[\s\S]*if \(step == 2\) \{[\s\S]*karaoke\.healStep = 3[\s\S]*两档用尽仍未出帧/);
   assert.match(tick, /healKaraokeStall\(p\)/);
 });
 
-test('定格账三处复位：起播、换曲、收播都重新起表，收播后不留残账', () => {
-  assert.match(startSong, /karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
-  assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.healStep = 0/);
-  assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
+test('定格账三处复位：起播、换曲、收播都重新起表（含首帧标记），收播后不留残账', () => {
+  assert.match(startSong, /karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
+  assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
+  assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
 });
 
 test('心跳不会一站死掉：播放器暂时为空时只要还在点歌就继续排下一跳', () => {
