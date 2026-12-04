@@ -6,9 +6,9 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 # 受控 VJ 动作（设备侧契约）
 
-> 状态：活跃。最后核对：2026-12-01。
+> 状态：活跃。最后核对：2026-12-04。
 
-2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）与闪色（STROBE_COLOR），2026-12-03 补派对点歌（song_play/song_control、曲库 31/32、音频分路），2026-12-04 曲库按样张扩成五大板块（31~35）并补队列序 / 轮播 / 置顶 / 时长。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
+2026-11-25 定，2026-11-28 补六色保持，2026-12-01 补跳动（BOUNCE）与闪色（STROBE_COLOR），2026-12-03 补派对点歌（song_play/song_control、曲库 31/32、音频分路），2026-12-04 曲库按样张扩成五大板块（31~35）并补队列序 / 轮播 / 置顶 / 时长，同日按老板「不要已点列表」口径把 `loop` 重定义为单曲循环（0=连播 / 1=这支反复播）、置顶只留云端端点不再下发。PAD / 云端下发的动作在盒子上的落点、回执与去重口径。
 上层设计见 `xvj-pad/docs/architecture.md` §3/§10，DMX 特效数值见 `docs/dmx-fx-channels.md`。
 
 ## 1. 信封
@@ -54,7 +54,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 | `resume_all` | — | 撤远端黑幕 + 恢复所有播放器 | 黑幕被 DMX 持有回 `BUSY` |
 | `stop_all` | — | 远端黑场 alpha = 1（播放继续） | 与 PAD「全关」同义；被 DMX 持有时回 `BUSY` |
 | `song_play` | `scene` A/B、`folder` **31~35**、`material` 文件名、`queue` 文件名数组（可选，≤500） | 派对点歌：盒子用**带音频**的专用播放器（`buildExoPlayer(withAudio=true)`，见 §6）起这一只，并按 `queue` 的顺序入队；队列与本机一只都对不上才退回整夹按名排序 | 31~35 = 五大板块（MTV/前场/中场/后场/定制），是 PAD 专用有声夹，与 1~30 的墙板/DMX 格子域不交叠，只经此动作的显式 folder 号到达；非 31~35 云端直接 400。**出不出画面只看扩展名**：视频挂 MV 层（画面+声音），音频只出声 |
-| `song_control` | `op` ∈ pause/resume/next/prev/stop/volume/seek/loop、`value`（volume 0~100、seek 秒、loop 0/1，其余忽略） | 对当前点歌播放器做传输控制 | next/prev 在入队的清单里跳；seek 定位；volume 改音量；loop 改轮播（开=整夹循环，关=播完当前这支即收）；stop 收掉点歌播放器 |
+| `song_control` | `op` ∈ pause/resume/next/prev/stop/volume/seek/loop、`value`（volume 0~100、seek 秒、loop 0/1，其余忽略） | 对当前点歌播放器做传输控制 | next/prev 在入队的清单里跳；seek 定位；volume 改音量；loop 改单曲循环（1=这支反复播，0=整夹连播播完接下一支）；stop 收掉点歌播放器 |
 
 数值口径（`fx` 的 `value`，与 DMX 的 raw 同一套语义）：
 
@@ -117,14 +117,14 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 11. 礼物：A/B/HDMI 窗与礼物几何、crop、旋转一致；隐藏点歌窗或禁用窗后礼物同步消失；默认 crop 时整帧填满窗口（允许变形），显式 crop 时直接取景、无隐藏裁切；切格/重建/送礼后礼物仍在色彩层上方且不受 COLOR/MONO 影响，频闪亮帧和黑幕仍压住礼物。
 12. 跳动：点开看两块屏素材窗 500ms 一拍缩放、LOGO 与礼物不动；再点一下归 1.0；叠加 DMX ZOOM 时倍率相乘；持有时切幕/重建仍跳（相位重来）；断网重连后 PAD 补发 0 收层。
 13. 闪色：`fx STROBE_COLOR 2` 后按住频闪 → 亮帧是红色；`1` 变快闪黑（黑一下亮一下，不同于黑场常黑）；`0` 回白；先 `fx STROBE 8` 再由 DMX 注帧持有通道 3 → 亮帧恒白；全关再全开后闪色仍保留。
-14. 点歌（派对）：`song_play folder=31 material=<某只>` → 盒子起**有声**专用播放器，视频出画面+声音、音频只出声，按 `queue` 顺序入队；换到 33~35 任一夹同样能起（五大板块）；置顶曲排到队列第 1 位后 `song_play` 直接落它；`song_control op=next/prev` 在队列里跳、`volume 50` 改音量、`seek 30` 定位、`pause/resume` 暂停恢复、`loop 0` 后这一支播完即收、`loop 1` 恢复连播、`stop` 收掉点歌播放器；`folder` 传 30/36 → 云端 400；心跳 `status_data.song` 带 `{folder, material, position_ms, duration_ms, playing, loop}`，`GET /api/pad/song` 读回给 PAD 校准进度与置顶/轮播初值。
+14. 点歌（派对）：`song_play folder=31 material=<某只>` → 盒子起**有声**专用播放器，视频出画面+声音、音频只出声，按 `queue` 顺序入队；换到 33~35 任一夹同样能起（五大板块）；`song_control op=next/prev` 在队列里跳、`volume 50` 改音量、`seek 30` 定位、`pause/resume` 暂停恢复、`loop 1` 后这一支反复播、`loop 0` 恢复整夹连播、`stop` 收掉点歌播放器；`folder` 传 30/36 → 云端 400；心跳 `status_data.song` 带 `{folder, material, position_ms, duration_ms, playing, loop}`，`GET /api/pad/song` 读回给 PAD 校准进度与单曲循环初值。
 
 ## 6. 派对点歌与音频分路（2026-12-03 落地，2026-12-04 按样张扩成五大板块）
 
 - **曲库五夹**：A 幕 `folder 31=MTV`、`32=前场`、`33=中场`、`34=后场`、`35=定制`（样张五大板块，一夹一板块），是 PAD 专用有声夹。**夹号不决定画面**：曲库里放的是视频就挂 MV 层出画面，是音频就只出声，同一夹混放也行，换曲按扩展名翻。目录沿用 `materialDirOf`（sceneA/31…sceneA/35），`isSafeFolderName` 天然放行；不进素材竖轨（01~10）、不进墙板/DMX（1~30）、不进预设格（`PRESET_FOLDER_RE` 仍 01~30）。云端 `folder_names` 已放宽到 01~35，五夹可存店级名字，工作台/素材管理标签条默认兜底名 MTV/前场/中场/后场/定制。
-- **队列序与置顶**：PAD 把屏幕上看到的顺序随 `song_play` 整份传成 `queue`（置顶曲排在第一），盒子按这个序入队；本机缺一只就跳过该只，一只都对不上（视图太旧）才退回整夹按文件名排序。置顶存在云端 `song_pins`（按房间），`GET /api/pad/song` 一并回 `pins`，盒子不参与置顶逻辑。
+- **队列序**：PAD 把屏幕上看到的顺序随 `song_play` 整份传成 `queue`（2026-12-04 起按文件名升序，不再有置顶排前）；本机缺一只就跳过该只，一只都对不上（视图太旧）才退回整夹按文件名排序。云端 `song_pins` 端点原样留着，PAD 侧已停用，盒子也不参与。
 - **时长**：上传时云端 `ffprobe` 量出 `materials.duration_ms`，随素材清单下发给 PAD 显示；盒子只回自己播放器读到的 `duration_ms`，不做二次解析。
-- **轮播**：`song_control op=loop value=1` → `REPEAT_MODE_ALL`（整夹连播）；`value=0` → `REPEAT_MODE_OFF`，且播完当前这支（播放器 AUTO 跳下一支的瞬间）就整段收掉，队列见底（`STATE_ENDED`）同样收。这个偏好跟音量一样跨曲、跨收播保留，起播时照它落 `repeatMode`。
+- **单曲循环**（`loop` 口径 2026-12-04 重定义）：`song_control op=loop value=1` → `REPEAT_MODE_ONE`（这一支反复播）；`value=0` → `REPEAT_MODE_ALL`（整夹连播，播完自动接下一支，队列转圈）。**没有已点列表，所以任何取值下都不会播完即收**；播放器 `STATE_ENDED` 只作为清单见底/播放器坏掉的兜底收播。这个偏好跟音量一样跨曲、跨收播保留，起播时照它落 `repeatMode`（默认关 = 连播）。
 - **音频分路（防 #348 死锁）**：全机 ExoPlayer 统一走 `buildExoPlayer(withAudio)`。默认 `false` → `noAudioRenderersFactory()`，本机不出声、彻底避开 audioserver binder 卡主线程那条 ANR 链（见 §播放器出口注释）。只有点歌五夹用 `true`：播放器整体挂到 `HandlerThread("xvj-audio", THREAD_PRIORITY_AUDIO)` 的 looper 上，渲染器与 `AudioTrack` 注册都在这条独立线程初始化，audioserver 再僵也只卡音频线程，主线程心跳/UI 不受牵连。
 - **状态回显**：点歌起播后，盒子把当前曲目塞进心跳 `status` 载荷的 `song` 字段（`xvj/device/{id}/status`，整段原文入 `devices.status_data`），带 `{folder, material, position_ms, duration_ms, playing, loop}`；云端 `GET /api/pad/song`（Bearer PAD token）读回，并附本店 `pins` 置顶清单。**不是实时进度**——心跳 30s 一段，进度条由 PAD 本地按 `duration_ms` 推算，本端点只用于进派对页/断线重连时校准一次；设备没在播回 `song:null`。
 - **域界不交叠**：`song_play` 的 folder 硬卡 31~35，`apply_material` 仍可 1~99（含 31~35 走无声素材链）。同一物理目录两种语义：点歌动作→有声专用播放器（可按扩展名出画面）；素材动作→并入既有无声素材窗，各走各的，互不接管。

@@ -3,7 +3,7 @@
 // 一次性自检：派对点歌（song_play/song_control）设备侧实现（docs/control-actions.md §6）。
 // 盯五件事：① folder 硬卡 31~35（五大板块）且队列按 PAD 传的顺序入队；② 有声播放器只在 xvj-audio 线程被碰（#348 防线）；
 // ③ MV 层按扩展名挂（视频出画面、音频只出声），排在礼物之上频闪之下，收播/释放窗口一并收干净；
-// ④ 轮播开关落地：开=整夹循环，关=播完当前这支即收，队列见底也收；⑤ 心跳 song 快照字段齐全。
+// ④ 单曲循环开关落地：1=这支反复播，0=整夹连播（播完一律接下一支，没有播完即收）；⑤ 心跳 song 快照字段齐全。
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -61,7 +61,7 @@ test('folder 硬卡 31~35（五大板块）：越界直接 CONFLICT，不落播�
   assert.match(main, /val SONG_FOLDERS = setOf\("31", "32", "33", "34", "35"\)/);
 });
 
-test('队列序：优先按 PAD 传来的顺序（置顶在第一），一只都对不上才退回整夹按名排序', () => {
+test('队列序：优先按 PAD 传来的顺序（屏上即文件名升序），一只都对不上才退回整夹按名排序', () => {
   assert.match(songFiles, /it\.extension\.lowercase\(\) in \(VIDEO_EXTS \+ AUDIO_EXTS\)/);
   assert.match(songFiles, /sortedBy \{ it\.name \}/);
   assert.match(queueOf, /if \(wanted\.isEmpty\(\)\) return local/);
@@ -111,11 +111,11 @@ test('控制枚举齐全：pause/resume/next/prev/volume/seek/loop 全在，stop
   assert.match(controlSong, /p\.hasNextMediaItem\(\)[\s\S]*p\.hasPreviousMediaItem\(\)/);
 });
 
-test('轮播开关：loop 只认 0/1，开=整夹循环、关=不再自动接；起播也照这个偏好落 repeatMode', () => {
-  assert.match(controlSong, /"loop" -> \{[\s\S]*if \(value != 0\.0 && value != 1\.0\) \{[\s\S]*karaoke\.loop = value == 1\.0[\s\S]*p\.repeatMode = if \(karaoke\.loop\) Player\.REPEAT_MODE_ALL else Player\.REPEAT_MODE_OFF/);
-  assert.match(startSong, /p\.repeatMode = if \(karaoke\.loop\) Player\.REPEAT_MODE_ALL else Player\.REPEAT_MODE_OFF/);
-  // 关轮播：这一支播完（播放器已 AUTO 跳到下一支）立刻收整段；队列见底（STATE_ENDED）同样收
-  assert.match(listener, /reason == Player\.MEDIA_ITEM_TRANSITION_REASON_AUTO && !karaoke\.loop[\s\S]*runOnUiThread \{ if \(karaoke\.active\) stopKaraoke\(\) \}/);
+test('单曲循环：loop 只认 0/1，1=这支反复播、0=整夹连播；起播也照这个偏好落 repeatMode', () => {
+  assert.match(controlSong, /"loop" -> \{[\s\S]*if \(value != 0\.0 && value != 1\.0\) \{[\s\S]*karaoke\.loop = value == 1\.0[\s\S]*p\.repeatMode = if \(karaoke\.loop\) Player\.REPEAT_MODE_ONE else Player\.REPEAT_MODE_ALL/);
+  assert.match(startSong, /p\.repeatMode = if \(karaoke\.loop\) Player\.REPEAT_MODE_ONE else Player\.REPEAT_MODE_ALL/);
+  // 没有已点列表：播完一律接下一支，旧的「轮播关=播完即收」AUTO 分支不许回来（STATE_ENDED 只兜清单见底）
+  assert.doesNotMatch(listener, /MEDIA_ITEM_TRANSITION_REASON_AUTO && !karaoke\.loop/);
   assert.match(listener, /state != Player\.STATE_ENDED\) return[\s\S]*runOnUiThread \{ if \(karaoke\.active\) stopKaraoke\(\) \}/);
 });
 
@@ -126,7 +126,7 @@ test('没在播点歌时控制回 OFFLINE；token 作废连点竞态', () => {
   assert.match(controlSong, /val token = karaoke\.token[\s\S]*karaokeHandler\.post \{[\s\S]*if \(token != karaoke\.token\)/);
 });
 
-test('收播收干净：快照清零（含 videoOn）、摘层、播放器 release 转 xvj-audio 线程；轮播/音量偏好保留', () => {
+test('收播收干净：快照清零（含 videoOn）、摘层、播放器 release 转 xvj-audio 线程；单曲循环/音量偏好保留', () => {
   assert.match(stop, /karaoke\.token\+\+/);
   assert.match(stop, /karaoke\.active = false/);
   assert.match(stop, /karaoke\.videoOn = false/);
@@ -146,7 +146,7 @@ test('心跳 song 快照：active 才带，六字段与契约一致（folder/mat
     assert.match(status, new RegExp(`put\\("${k}", karaoke\\.`)));
   // 进度由 xvj-audio 线程 1s 一跳写快照，心跳线程只读 volatile 账
   assert.match(method('armKaraokeTick'), /karaoke\.positionMs = p\.currentPosition[\s\S]*karaoke\.playing = p\.isPlaying/);
-  assert.match(main, /private class KaraokeState \{[\s\S]*@Volatile var loop: Boolean = true[\s\S]*@Volatile var videoOn: Boolean = false[\s\S]*\}/);
+  assert.match(main, /private class KaraokeState \{[\s\S]*@Volatile var loop: Boolean = false[\s\S]*@Volatile var videoOn: Boolean = false[\s\S]*\}/);
 });
 
 test('曲库进同步漏斗：对账扫到 35、清理按夹取音视频口径（CI #396 台架实测 A32 不下发之防）', () => {

@@ -441,8 +441,8 @@ class MainActivity : AppCompatActivity() {
         @Volatile var playing: Boolean = false
         /** 音量偏好（0..1）：换曲不换音量，收播也不抹，下次点歌接着用 */
         @Volatile var volume: Float = 1f
-        /** 轮播偏好：开=整夹循环连播，关=播完当前这支即收；跟音量一样跨曲保留 */
-        @Volatile var loop: Boolean = true
+        /** 单曲循环偏好：开=这一支反复播（REPEAT_MODE_ONE），关=整夹连播（REPEAT_MODE_ALL）；跟音量一样跨曲保留 */
+        @Volatile var loop: Boolean = false
         /** 当前这支是否出画面（视频扩展名）：主线程读写，换曲时跟着 fileName 一起翻 */
         @Volatile var videoOn: Boolean = false
     }
@@ -3923,7 +3923,7 @@ class MainActivity : AppCompatActivity() {
                     val folder = cmd.optInt("folder", 0)
                     val folderKey = sceneFolderKey(cmd.optString("scene", "A"), folder)
                     val material = cmd.optString("material", "")
-                    // queue = PAD 屏幕上看到的顺序（置顶在第一），缺省则盒子按文件名自己排
+                    // queue = PAD 屏幕上看到的顺序（文件名升序），缺省则盒子按文件名自己排
                     val arr = cmd.optJSONArray("queue")
                     val wanted = if (arr == null) emptyList() else (0 until arr.length()).map { arr.optString(it, "") }
                     ackDone = true
@@ -9199,7 +9199,7 @@ class MainActivity : AppCompatActivity() {
         }?.sortedBy { it.name } ?: emptyList()
     }
 
-    /** 起播队列顺序：PAD 传来的 queue 优先（置顶排在第一），本机一只都对不上才退回整夹排序 */
+    /** 起播队列顺序：PAD 传来的 queue 优先（屏上顺序 = 文件名升序），本机一只都对不上才退回整夹排序 */
     private fun songQueueOf(folderKey: String, wanted: List<String>): List<File> {
         val local = songFilesOf(folderKey)
         if (wanted.isEmpty()) return local
@@ -9216,13 +9216,6 @@ class MainActivity : AppCompatActivity() {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
             if (karaoke.player !== p) return
             val name = item?.localConfiguration?.uri?.lastPathSegment ?: ""
-            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && !karaoke.loop) {
-                // 轮播关：这一支播完就收。播放器已经跳到下一支了，这里立刻把整段撤掉，别让画面留在下一首上
-                karaoke.playing = false
-                logToFile("点歌轮播已关：$name 播完即收", "INFO", "PLAYBACK", "SONG")
-                runOnUiThread { if (karaoke.active) stopKaraoke() }
-                return
-            }
             karaoke.fileName = name
             karaoke.positionMs = 0L
             karaoke.durationMs = 0L
@@ -9236,7 +9229,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPlaybackStateChanged(state: Int) {
             if (karaoke.player !== p || state != Player.STATE_ENDED) return
-            // 队列见底（轮播关时播到最后一支）：账清干净，别让 PAD 以为还在播
+            // 兜底：连播/单曲循环都让队列见底不了，真到 ENDED 只可能是清单空了或播放器坏了，账要清干净
             karaoke.playing = false
             runOnUiThread { if (karaoke.active) stopKaraoke() }
         }
@@ -9372,7 +9365,7 @@ class MainActivity : AppCompatActivity() {
                 karaoke.player = np
                 np.addListener(karaokeListener(np))
             }
-            p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+            p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
             p.volume = karaoke.volume
             p.setMediaItems(items)
             p.seekTo(idx, 0L)
@@ -9462,13 +9455,13 @@ class MainActivity : AppCompatActivity() {
                     karaoke.positionMs = ms
                 }
                 "loop" -> {
-                    // 轮播：1=整夹连播（REPEAT_MODE_ALL），0=播完当前这支就收（见 karaokeListener 的 AUTO 分支）
+                    // 单曲循环：1=这一支反复播（REPEAT_MODE_ONE），0=整夹连播（REPEAT_MODE_ALL，播完自动接下一支）
                     if (value != 0.0 && value != 1.0) {
                         publishAck(cmdId, false, "CONFLICT")
                         return@post
                     }
                     karaoke.loop = value == 1.0
-                    p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+                    p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
                 }
                 else -> {
                     logToFile("点歌控制被拒：未知 op=$op", "WARN", "PLAYBACK", "SONG")
