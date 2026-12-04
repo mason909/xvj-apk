@@ -140,6 +140,23 @@ test('退出/停播/释放窗口一并收点歌；换格重建时 MV 层按 vide
   assert.match(refresh, /if \(karaoke\.active && karaoke\.videoOn\) attachKaraokeLayer\(true\)/);
 });
 
+test('墙板/DMX 有效触发让位（2026-12-04「播了 MTV 之后按墙板要能回去」）：去抖之后、切格之前整段收点歌并补一发心跳', () => {
+  const panel = method('applyPanelSource');
+  const wallEvent = method('handleWallPanelEvent');
+  assert.match(panel, /if \(karaoke\.active\) \{[\s\S]*?stopKaraoke\(\)[\s\S]*?sendStatus\("online"\)/);
+  // 位置就是口径本身：退出态与去抖重复帧都在它前面 return，不然「按了没反应」会变成「按一下就掐歌」
+  const exitedAt = panel.indexOf('设备已退出到桌面');
+  const debounceAt = panel.indexOf('去抖跳过');
+  const stopAt = panel.indexOf('stopKaraoke()');
+  assert.ok(exitedAt >= 0 && exitedAt < stopAt, '退出态不该收点歌（先 return）');
+  assert.ok(debounceAt >= 0 && debounceAt < stopAt, '去抖重复帧不该收点歌');
+  assert.ok(stopAt < panel.indexOf('playFolderInWindow('), '要在真正切格之前收，收完画面才露得出来');
+  // 全开/全关码走的是覆盖层，命中即 return，压根到不了 applyPanelSource
+  const blackoutAt = wallEvent.indexOf('applyPanelBlackout(true, hex)');
+  assert.ok(blackoutAt >= 0 && wallEvent.indexOf('return', blackoutAt) < wallEvent.indexOf('applyPanelSource('),
+    '全关码必须在查绑定表之前就 return');
+});
+
 test('心跳 song 快照：active 才带，六字段与契约一致（folder/material/position_ms/duration_ms/playing/loop）', () => {
   assert.match(status, /if \(karaoke\.active && karaoke\.folderKey\.isNotEmpty\(\)\) \{/);
   ['folder', 'material', 'position_ms', 'duration_ms', 'playing', 'loop'].forEach(k =>

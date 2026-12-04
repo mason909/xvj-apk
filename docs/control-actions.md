@@ -126,5 +126,10 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
 - **时长**：上传时云端 `ffprobe` 量出 `materials.duration_ms`，随素材清单下发给 PAD 显示；盒子只回自己播放器读到的 `duration_ms`，不做二次解析。
 - **单曲循环**（`loop` 口径 2026-12-04 重定义）：`song_control op=loop value=1` → `REPEAT_MODE_ONE`（这一支反复播）；`value=0` → `REPEAT_MODE_ALL`（整夹连播，播完自动接下一支，队列转圈）。**没有已点列表，所以任何取值下都不会播完即收**；播放器 `STATE_ENDED` 只作为清单见底/播放器坏掉的兜底收播。这个偏好跟音量一样跨曲、跨收播保留，起播时照它落 `repeatMode`（默认关 = 连播）。
 - **音频分路（防 #348 死锁）**：全机 ExoPlayer 统一走 `buildExoPlayer(withAudio)`。默认 `false` → `noAudioRenderersFactory()`，本机不出声、彻底避开 audioserver binder 卡主线程那条 ANR 链（见 §播放器出口注释）。只有点歌五夹用 `true`：播放器整体挂到 `HandlerThread("xvj-audio", THREAD_PRIORITY_AUDIO)` 的 looper 上，渲染器与 `AudioTrack` 注册都在这条独立线程初始化，audioserver 再僵也只卡音频线程，主线程心跳/UI 不受牵连。
-- **状态回显**：点歌起播后，盒子把当前曲目塞进心跳 `status` 载荷的 `song` 字段（`xvj/device/{id}/status`，整段原文入 `devices.status_data`），带 `{folder, material, position_ms, duration_ms, playing, loop}`；云端 `GET /api/pad/song`（Bearer PAD token）读回，并附本店 `pins` 置顶清单。**不是实时进度**——心跳 30s 一段，进度条由 PAD 本地按 `duration_ms` 推算，本端点只用于进派对页/断线重连时校准一次；设备没在播回 `song:null`。
+- **状态回显**：点歌起播后，盒子把当前曲目塞进心跳 `status` 载荷的 `song` 字段（`xvj/device/{id}/status`，整段原文入 `devices.status_data`），带 `{folder, material, position_ms, duration_ms, playing, loop}`；云端 `GET /api/pad/song`（Bearer PAD token）读回，并附本店 `pins` 置顶清单。**不是实时进度**——心跳 30s 一段，进度条由 PAD 本地按 `duration_ms` 推算，本端点用于进派对页/断线重连校准一次、播放中每 15s 补校一次；设备没在播回 `song:null`。
 - **域界不交叠**：`song_play` 的 folder 硬卡 31~35，`apply_material` 仍可 1~99（含 31~35 走无声素材链）。同一物理目录两种语义：点歌动作→有声专用播放器（可按扩展名出画面）；素材动作→并入既有无声素材窗，各走各的，互不接管。
+- **墙板/DMX 让位（2026-12-04 老板定调「播了 MTV 之后按墙板要能回去」）**：MV 层盖在素材窗包络之上，墙板切格只动底下那一路，不收层的话现场就是"按了没反应"。口径 = **任何一次有效的墙板/DMX 切格触发（`applyPanelSource` 过了 exited 与去抖两道闸）先 `stopKaraoke()`，画面与声音一起收**，随后补一发心跳让云端立刻知道 `song` 没了。三条边界：
+  - 去抖吃掉的重复帧（按下/松开两帧）不算按键，不收；
+  - **全开/全关码不收点歌**——那两个码的语义一直是"覆盖层、播放不停"，命中即 return，走不到这里；
+  - PAD 自己按「切歌/下一支」不受影响，那是点歌内部的推进。
+  PAD 侧配套：派对页播放中每 15s 借本地播放头的节拍补校一次 `GET /api/pad/song`，否则盒子被墙板按停后进度条会一直空转（刚点完歌的 40s 保护窗照旧，最迟一两拍内认回「待机」）。

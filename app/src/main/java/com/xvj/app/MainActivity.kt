@@ -2715,7 +2715,8 @@ class MainActivity : AppCompatActivity() {
      *   解析不出目标格（这一帧这一幕没绑 / 那格不在映射里）→ 那扇窗保持原样，宁可停在旧画面也不切到黑屏；
      *   DMX 源还要过该格 play_settings.dmx 的闸（A/B 各判各的）；
      *   正在试播的那一格先收尾再切 —— 不收的话试播播完的恢复回调会把画面拽回按键之前；
-     *   重复帧 [WALLPANEL_REPEAT_DEBOUNCE_MS] 内只认一次（按下/松开的重复帧），超出窗口才算"下一支"。
+     *   重复帧 [WALLPANEL_REPEAT_DEBOUNCE_MS] 内只认一次（按下/松开的重复帧），超出窗口才算"下一支"；
+     *   点歌（含 MV 画面层）在任何有效按键前整段收掉 —— MV 盖在素材窗之上，不收就等于按不动。
      * 必须在主线程调用（换 playlist）；WallPanelLink / DmxLink 的事件已经 post 到主线程。
      */
     private fun applyPanelSource(source: PanelSource, hex: String) {
@@ -2734,6 +2735,15 @@ class MainActivity : AppCompatActivity() {
         if (repeat && now - panelSourceAtMs < WALLPANEL_REPEAT_DEBOUNCE_MS) {
             logToFile("${noun}重复帧 ${describeSource(source)}（${now - panelSourceAtMs}ms 内），去抖跳过", "INFO", cat, "SKIP")
             return
+        }
+        // 墙板/DMX 是画面的最高权限（2026-12-04 老板定调「播了 MTV 之后按墙板要能回去」）：
+        // MV 层盖在素材窗包络之上，不收掉的话切格切得再准现场也只看得到 MTV，按了像没按。
+        // 画面与声音一起收（老板选的这条口径），并立刻补一发心跳，PAD 不必等 30s 才知道歌断了。
+        // 去抖吃掉的重复帧不算按键，走到这里的有效按键才收；全开全关码在上面就 return，不碰点歌。
+        if (karaoke.active) {
+            stopKaraoke()
+            logToFile("${noun}触发 ${describeSource(source)}：点歌让位，画面与声音一起收掉", "INFO", cat, "SONG")
+            sendStatus("online")
         }
         val scenes = appliedScenes
         if (scenes == null) {
