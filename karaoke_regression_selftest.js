@@ -95,7 +95,8 @@ test('MV 层按扩展名挂：视频出画面、音频只出声；层挂在主�
   assert.match(main, /private fun isKaraokeVideo\(name: String\): Boolean = name\.substringAfterLast\('\.', ""\)\.lowercase\(\) in VIDEO_EXTS/);
   // 起播按这一支的扩展名定画面，换曲时也照样翻
   assert.match(startSong, /karaoke\.videoOn = isKaraokeVideo\(queue\[idx\]\.name\)[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
-  assert.match(listener, /val video = isKaraokeVideo\(name\)[\s\S]*if \(video != karaoke\.videoOn\)[\s\S]*runOnUiThread \{ attachKaraokeLayer\(video\) \}/);
+  // 换曲翻画面层时要在落地前再核一遍：这期间收播/换歌就不能把空层挂上去
+  assert.match(listener, /val video = isKaraokeVideo\(name\)[\s\S]*if \(video != karaoke\.videoOn\)[\s\S]*runOnUiThread \{\s*\n\s*if \(karaoke\.active && karaoke\.player === p && karaoke\.videoOn == video\) attachKaraokeLayer\(video\)/);
 });
 
 test('层级：点歌层在礼物之上、频闪亮帧之下（黑幕始终压得住）', () => {
@@ -134,7 +135,7 @@ test('收播收干净：快照清零（含 videoOn）、摘层、播放器 relea
   assert.match(stop, /karaoke\.active = false/);
   assert.match(stop, /karaoke\.videoOn = false/);
   assert.match(stop, /detachKaraokeLayer\(\)/);
-  assert.match(stop, /karaokeHandler\.post \{ runCatching \{ p\.release\(\) \} \}/);
+  assert.match(stop, /karaokeHandler\.post \{\s*\n\s*if \(p != null\) runCatching \{ p\.release\(\) \}/);
   assert.doesNotMatch(stop, /karaoke\.loop = |karaoke\.volume = /);
 });
 
@@ -200,17 +201,36 @@ test('MV 定格看护：视频在播却连续没有新帧上屏 → 先按当前
   assert.match(heal, /if \(now - karaoke\.healAt < KARAOKE_STALL_MS\) return/);
   // 台架 #400 实测：重挂 Surface 挡不住定格，按当前位置重解才救回来 ⇒ 重解在前
   const seekFirst = heal.search(/if \(step == 0\) \{[\s\S]{0,120}p\.seekTo\(p\.currentPosition\)/);
-  const reattachSecond = heal.search(/\}\s*else \{[\s\S]{0,160}p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(Surface\(st\)\)/);
+  // 重挂要把纹理周转回主线程再回播放器线程，还统一走 karaokeSurfaceFor 的 Surface 缓存
+  const reattachSecond = heal.search(/\}\s*else \{[\s\S]{0,900}runOnUiThread \{[\s\S]{0,300}karaokeHandler\.post \{[\s\S]{0,300}karaokeSurfaceFor\(st\)[\s\S]{0,200}p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(s\)/);
   assert.ok(seekFirst >= 0 && reattachSecond > seekFirst, '两档顺序：先关键帧重解、后重挂画面');
+  // TextureView 只能在主线程碰：取纹理必须在 runOnUiThread 里，Surface 只由 karaokeSurfaceFor 造
+  assert.match(heal, /runOnUiThread \{\s*\n\s*val st = karaoke\.surface\?\.surfaceTexture/);
+  assert.doesNotMatch(heal, /Surface\(st\)/);
   // 两档用尽就停手，只记一次 ERROR，不能变成每秒折腾播放器
   assert.match(heal, /if \(step >= 2\) \{[\s\S]*if \(step == 2\) \{[\s\S]*karaoke\.healStep = 3[\s\S]*两档用尽仍未出帧/);
   assert.match(tick, /healKaraokeStall\(p\)/);
 });
 
-test('定格账三处复位：起播、换曲、收播都重新起表（含首帧标记），收播后不留残账', () => {
+test('定格账四处复位：起播、换曲、收播、纹理重建都重新起表（含首帧标记），收播后不留残账', () => {
   assert.match(startSong, /karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
   assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
   assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
+  // TextureView 重建（隐藏再显示）后纹理换了一块：按首帧重新宽限，否则新纹理会被当成定格
+  assert.match(attach, /override fun onSurfaceTextureAvailable\(st: SurfaceTexture, w: Int, h: Int\) \{[\s\S]{0,120}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
+});
+
+test('Surface 缓存生命周期：同一块纹理只包一层，播放器 release 之后才 release（ExoPlayer 不接管所有权）', () => {
+  const surf = method('karaokeSurfaceFor');
+  const karaokeState = main.slice(main.indexOf('private class KaraokeState'), main.indexOf('private class KaraokeState') + 1200);
+  assert.match(karaokeState, /var videoSurface: Surface\? = null/);
+  assert.match(karaokeState, /var videoSt: SurfaceTexture\? = null/);
+  // 命中缓存直接复用；纹理换了/旧 Surface 失效才重造，失效的旧 Surface 由我们自己收
+  assert.match(surf, /if \(karaoke\.videoSt === st && cur != null && cur\.isValid\) return cur/);
+  assert.match(surf, /if \(cur != null && !cur\.isValid\) runCatching \{ cur\.release\(\) \}/);
+  assert.match(surf, /val s = runCatching \{ Surface\(st\) \}\.getOrNull\(\)/);
+  // 收播：先放播放器、再放缓存 Surface（顺序反了会和渲染器抢同一个 buffer）
+  assert.match(stop, /p\.release\(\)[\s\S]{0,200}karaoke\.videoSurface\?\.let \{ runCatching \{ it\.release\(\) \} \}[\s\S]{0,80}karaoke\.videoSurface = null[\s\S]{0,80}karaoke\.videoSt = null/);
 });
 
 test('心跳不会一站死掉：播放器暂时为空时只要还在点歌就继续排下一跳', () => {

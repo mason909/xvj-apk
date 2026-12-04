@@ -430,6 +430,10 @@ class MainActivity : AppCompatActivity() {
     private class KaraokeState {
         var container: FrameLayout? = null
         var surface: TextureView? = null
+        /** 给播放器用的画面 Surface（xvj-audio 线程独占）：同一块 SurfaceTexture 只包一层，重挂/换曲复用 */
+        var videoSurface: Surface? = null
+        /** videoSurface 包的是哪块纹理：TextureView 重建后纹理换了才重造 Surface */
+        var videoSt: SurfaceTexture? = null
         @Volatile var player: ExoPlayer? = null
         @Volatile var folderKey: String = ""
         /** 换代计数：收播/重新起播后旧的延迟任务与回调一律作废 */
@@ -458,7 +462,8 @@ class MainActivity : AppCompatActivity() {
     private val karaoke = KaraokeState()
     /** 点歌播放器绑在 xvj-audio 的 looper 上，所有播放器调用都必须经这个 Handler */
     private val karaokeHandler by lazy { Handler(audioThread.looper) }
-    private var karaokeTick: Runnable? = null
+    /** 1s 进度回调：armKaraokeTick 在 xvj-audio 写、stopKaraoke 在主线程读完置空，必须 volatile */
+    @Volatile private var karaokeTick: Runnable? = null
 
     /** 命令回执去重：cmd_id -> 已发回执原文（LRU 256，见 docs/control-actions.md） */
     private val cmdAckCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
@@ -4763,6 +4768,8 @@ class MainActivity : AppCompatActivity() {
         reconnectScheduler.shutdownNow()
         // 发送线程收尾：quitSafely 会把已排队的最后几条（offline 状态）跑完再退
         mqttTxThread.quitSafely()
+        // 派对播放器线程同理：quitSafely 先把 stopKaraoke 排进去的 release 跑完
+        if (::audioThread.isInitialized) audioThread.quitSafely()
     }
 
     /** 终端模式：吃掉返回键，不允许退出 */
@@ -6677,11 +6684,11 @@ class MainActivity : AppCompatActivity() {
         refreshLogoLayer(scenes)
         // 窗口几何变了，窗口正中的运维面板跟着挪
         refreshWindowStatusOverlays()
-        refreshGiftLayout(scenes)
-        // 屏上现在就是这份配置了：指纹跟着走，否则下一轮素材对账收尾会白重建一次、视频重头播
+        // 屏上现在就是这份配置：礼物/MV 层要按新几何算包络，先记账再重排
         appliedScenes = scenes
         appliedScenesFp = scenesFingerprint(scenes)
         appliedPlaySettingsJson = playSettingsJson(scenes)
+        refreshGiftLayout(scenes)
         Log.d(TAG, "applyLiveWindowUpdate: 轻量应用 ${desired.size} 个窗口")
         return true
     }
@@ -9248,7 +9255,10 @@ class MainActivity : AppCompatActivity() {
             val video = isKaraokeVideo(name)
             if (video != karaoke.videoOn) {
                 karaoke.videoOn = video
-                runOnUiThread { attachKaraokeLayer(video) }
+                // 落地再核一遍：这期间收播/换歌了就别把空层挂上去（会留下一块永远没画面的 TextureView 压在所有窗上）
+                runOnUiThread {
+                    if (karaoke.active && karaoke.player === p && karaoke.videoOn == video) attachKaraokeLayer(video)
+                }
             }
         }
 
@@ -9319,13 +9329,38 @@ class MainActivity : AppCompatActivity() {
             p.seekTo(p.currentPosition)
             logToFile("MV 定格 ${stalled}ms：关键帧重解自愈", "WARN", "PLAYBACK", "SONG")
         } else {
-            val st = karaoke.surface?.surfaceTexture
-            if (st != null) {
-                p.setVideoSurface(null)
-                p.setVideoSurface(Surface(st))
+            // TextureView 只在主线程碰：先回主线程取纹理，再把重挂转回 xvj-audio（播放器线程）
+            runOnUiThread {
+                val st = karaoke.surface?.surfaceTexture
+                if (st == null) return@runOnUiThread
+                karaokeHandler.post {
+                    if (karaoke.player !== p) return@post
+                    val s = karaokeSurfaceFor(st) ?: return@post
+                    // 同一块纹理也要先摘再挂：重挂的用意就是逼渲染器重新绑定
+                    p.setVideoSurface(null)
+                    p.setVideoSurface(s)
+                }
             }
             logToFile("MV 定格 ${stalled}ms：重挂画面自愈", "WARN", "PLAYBACK", "SONG")
         }
+    }
+
+    /**
+     * xvj-audio 线程：把一块 SurfaceTexture 包成 Surface（同一块纹理只包一层，重挂/换曲复用）。
+     * 纹理已经换了（TextureView 重建）才重造；旧 Surface 已失效就顺手放掉——ExoPlayer 不接管所有权。
+     */
+    private fun karaokeSurfaceFor(st: SurfaceTexture): Surface? {
+        val cur = karaoke.videoSurface
+        if (karaoke.videoSt === st && cur != null && cur.isValid) return cur
+        if (cur != null && !cur.isValid) runCatching { cur.release() }
+        val s = runCatching { Surface(st) }.getOrNull()
+        if (s == null) {
+            logToFile("MV 画面换 Surface 失败：纹理已释放", "WARN", "PLAYBACK", "SONG")
+            return null
+        }
+        karaoke.videoSt = st
+        karaoke.videoSurface = s
+        return s
     }
 
     /**
@@ -9361,9 +9396,13 @@ class MainActivity : AppCompatActivity() {
             tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                     karaoke.frameAt = SystemClock.elapsedRealtime()
+                    // 新纹理还没出过帧：按首帧宽限算，别拿 3s 定格预算裁它
+                    karaoke.frameSeen = false
                     karaoke.healStep = 0
                     val p = karaoke.player ?: return
-                    karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(Surface(st)) }
+                    karaokeHandler.post {
+                        if (karaoke.player === p) karaokeSurfaceFor(st)?.let { p.setVideoSurface(it) }
+                    }
                 }
 
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
@@ -9451,7 +9490,7 @@ class MainActivity : AppCompatActivity() {
             p.seekTo(idx, 0L)
             p.prepare()
             p.playWhenReady = true
-            if (texture != null) p.setVideoSurface(Surface(texture))
+            if (texture != null) karaokeSurfaceFor(texture)?.let { p.setVideoSurface(it) }
             if (token != karaoke.token) {
                 // 起播途中收播已生效：就地放掉，不留 active 残账
                 runCatching { p.release() }
@@ -9465,6 +9504,15 @@ class MainActivity : AppCompatActivity() {
             karaoke.durationMs = 0L
             karaoke.playing = true
             karaoke.active = true
+            // 提交之后再看一眼 token：收播恰好插在上面几行之间时，别把账重新置真（tick 会空转不休）
+            if (token != karaoke.token) {
+                karaoke.active = false
+                karaoke.playing = false
+                karaoke.fileName = ""
+                logToFile("点歌作废：收播在提交瞬间生效（$folderKey/$filename）", "INFO", "PLAYBACK", "SONG")
+                publishAck(cmdId, false, "CONFLICT")
+                return@post
+            }
             armKaraokeTick()
             logToFile("点歌起播：$folderKey/${queue[idx].name}（整夹 ${queue.size} 只，第 ${idx + 1} 首）",
                 "INFO", "PLAYBACK", "SONG")
@@ -9573,7 +9621,13 @@ class MainActivity : AppCompatActivity() {
         karaokeTick = null
         val p = karaoke.player
         karaoke.player = null
-        if (p != null) karaokeHandler.post { runCatching { p.release() } }
+        karaokeHandler.post {
+            if (p != null) runCatching { p.release() }
+            // 播放器放掉之后才是放 Surface 的安全时刻：ExoPlayer 不接管所有权，这层缓存要自己收
+            karaoke.videoSurface?.let { runCatching { it.release() } }
+            karaoke.videoSurface = null
+            karaoke.videoSt = null
+        }
     }
 
     // ---------------- 命令回执 ----------------
