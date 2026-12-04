@@ -330,8 +330,8 @@ class MainActivity : AppCompatActivity() {
      */
     private val VIDEO_EXTS = setOf("mp4", "mkv", "avi", "mov", "webm")
     /**
-     * 派对曲库认的音频扩展名 —— 与云端 server.js 的 AUDIO_EXT 同源：32=音乐只出声，
-     * 31=MV 走 VIDEO_EXTS。只有点歌链（songFilesOf）用得上，墙板/DMX/素材窗仍只看视频。
+     * 派对曲库认的音频扩展名 —— 与云端 server.js 的 AUDIO_EXT 同源：曲库 31~35 里音频只出声，
+     * 视频（VIDEO_EXTS）才挂 MV 层出画面。只有点歌链（songFilesOf/syncExtsOf）用得上，墙板/DMX/素材窗仍只看视频。
      */
     private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
     /** 兜底窗口 ID：scenes 里两幕都没有任何窗口时，applySceneConfigs 自动建这一个整屏（基准尺寸）SCENE_A 窗口*/
@@ -422,8 +422,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 派对点歌（song_play/song_control，契约见 docs/control-actions.md §6）：
-     * 一只带音频专用播放器（buildExoPlayer(withAudio=true)，落在 xvj-audio 线程，#348 防线），整夹队列循环。
-     * 31=MV 挂主屏点歌层出画面，32=音乐只出声不挂层。
+     * 一只带音频专用播放器（buildExoPlayer(withAudio=true)，落在 xvj-audio 线程，#348 防线），队列连播。
+     * 31~35 = 五大板块曲库（MTV/前场/中场/后场/定制），夹内按扩展名定画面：视频挂 MV 层、音频只出声。
      * 线程口径：container/surface 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
      * 靠 token + 引用比对作废在途回调）；active/fileName/进度快照跨线程，全部 @Volatile。
      */
@@ -441,6 +441,10 @@ class MainActivity : AppCompatActivity() {
         @Volatile var playing: Boolean = false
         /** 音量偏好（0..1）：换曲不换音量，收播也不抹，下次点歌接着用 */
         @Volatile var volume: Float = 1f
+        /** 轮播偏好：开=整夹循环连播，关=播完当前这支即收；跟音量一样跨曲保留 */
+        @Volatile var loop: Boolean = true
+        /** 当前这支是否出画面（视频扩展名）：主线程读写，换曲时跟着 fileName 一起翻 */
+        @Volatile var videoOn: Boolean = false
     }
 
     private val karaoke = KaraokeState()
@@ -728,6 +732,8 @@ class MainActivity : AppCompatActivity() {
         const val DIM_TAG = "xvj_dim"
         const val GIFT_TAG = "xvj_gift"
         const val KARAOKE_TAG = "xvj_karaoke"
+        /** 派对曲库夹编号（31~35 = MTV/前场/中场/后场/定制），与服务端 PAD_SONG_FOLDERS 同口径 */
+        val SONG_FOLDERS = setOf("31", "32", "33", "34", "35")
         /**
          * 进程内当前活着的 MainActivity。系统在某些入口组合下会在同一个进程里起两个实例
          * （实例在 standard 栈时按 HOME 键会在 home 栈再起一个），两个实例各连一次 MQTT，
@@ -3139,6 +3145,7 @@ class MainActivity : AppCompatActivity() {
                         put("position_ms", karaoke.positionMs)
                         put("duration_ms", karaoke.durationMs)
                         put("playing", karaoke.playing)
+                        put("loop", karaoke.loop)
                     })
                 }
                 put("timestamp", System.currentTimeMillis())
@@ -3916,8 +3923,11 @@ class MainActivity : AppCompatActivity() {
                     val folder = cmd.optInt("folder", 0)
                     val folderKey = sceneFolderKey(cmd.optString("scene", "A"), folder)
                     val material = cmd.optString("material", "")
+                    // queue = PAD 屏幕上看到的顺序（置顶在第一），缺省则盒子按文件名自己排
+                    val arr = cmd.optJSONArray("queue")
+                    val wanted = if (arr == null) emptyList() else (0 until arr.length()).map { arr.optString(it, "") }
                     ackDone = true
-                    mqttHandler.post { startSong(folderKey, folder, material, cmdId) }
+                    mqttHandler.post { startSong(folderKey, folder, material, cmdId, wanted) }
                 }
                 "song_control" -> {
                     val op = cmd.optString("op", "").lowercase()
@@ -4299,13 +4309,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 对账单幕 32 个文件夹（01..30 素材窗 + 31/32 派对曲库）：映射有素材 → 比对出待下载任务、删除多余；未映射或空 → 清空本地目录
+     * 对账单幕 35 个文件夹（01..30 素材窗 + 31..35 派对曲库）：映射有素材 → 比对出待下载任务、删除多余；未映射或空 → 清空本地目录
      * @return 本幕所有文件夹凑出的下载计划（不在此处下载，交给 runDownloadPlan 统一跑进度）
      */
     private fun syncSceneFolders(scenePrefix: String, folderMappings: org.json.JSONObject, allMaterials: MutableMap<String, org.json.JSONArray>): SyncPlan {
         val plan = SyncPlan()
-        // 1..30 是素材窗文件夹；31/32 为派对曲库（PAD 点歌，盒子本地播），同一条漏斗一起对账
-        for (i in 1..32) {
+        // 1..30 是素材窗文件夹；31~35 为派对曲库（PAD 点歌，盒子本地播），同一条漏斗一起对账
+        for (i in 1..35) {
             val folderNum = String.format("%02d", i)
             val prefixedKey = scenePrefix + folderNum  // "A01", "B02"
             // 键格式兼容：统一带前缀（"A01"）；纯编号（"01"）为旧数据兜底
@@ -4525,9 +4535,13 @@ class MainActivity : AppCompatActivity() {
         return dir.listFiles()?.filter { it.extension.lowercase() in VIDEO_EXTS } ?: emptyList()
     }
 
-    /** 同步对账按夹取扩展名：31/32 是派对曲库，视频和音频都算素材；其余夹只看视频。 */
+    /** 曲库夹编号（31~35）：五大板块，音频也算素材。 */
+    private fun songFolderTail(folderId: String): Boolean =
+        folderId.takeLast(2) in SONG_FOLDERS
+
+    /** 同步对账按夹取扩展名：31~35 是派对曲库，视频和音频都算素材；其余夹只看视频。 */
     private fun syncExtsOf(folderId: String): Set<String> =
-        if (folderId.endsWith("31") || folderId.endsWith("32")) VIDEO_EXTS + AUDIO_EXTS else VIDEO_EXTS
+        if (songFolderTail(folderId)) VIDEO_EXTS + AUDIO_EXTS else VIDEO_EXTS
 
     /** 同步清理口径下的「本地素材」：与 syncExtsOf 同判据，防点歌夹的音频被当成杂项漏删。 */
     private fun playableFilesOf(folderId: String): List<File> {
@@ -4746,8 +4760,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 预建素材目录：根下 01..30，外加 scenea/01..30 与 sceneb/01..30（三套各 30 个，
-     *   不是旧注释写的"20 个 (01-20)"；scene 目录名统一小写）
+     * 预建素材目录：根下 01..35，外加 scenea/01..35 与 sceneb/01..35（三套各 35 个，
+     *   01~30 素材窗 + 31~35 派对曲库）
      * 三种形态各自对应一条解析路径：无前缀 "01" → 根目录、"A01" → scenea/01、"B01" → sceneb/01
      * 只是 mkdirs 占位，好让播放器直接按 A01→scenea/01 找目录时不撞空路径；
      * 素材真正的增删由 syncFolderWithIds 负责，两者对目录的处理是幂等的。
@@ -4759,7 +4773,7 @@ class MainActivity : AppCompatActivity() {
                 baseDir.mkdirs()
             }
 
-            for (i in 1..30) {
+            for (i in 1..35) {
                 val folderName = String.format("%02d", i)
                 val folder = File(baseDir, folderName)
                 if (!folder.exists()) {
@@ -4767,11 +4781,11 @@ class MainActivity : AppCompatActivity() {
                     Log.d(TAG, "Created folder: ${folder.absolutePath}")
                 }
             }
-            // 创建 sceneA/ 和 sceneB/ 子目录树（01-30）
+            // 创建 sceneA/ 和 sceneB/ 子目录树（01-35，scene 目录名统一小写）
             for (scene in listOf("scenea", "sceneb")) {
                 val sceneDir = File(baseDir, scene)
                 if (!sceneDir.exists()) sceneDir.mkdirs()
-                for (i in 1..30) {
+                for (i in 1..35) {
                     val folderName = String.format("%02d", i)
                     val folder = File(sceneDir, folderName)
                     if (!folder.exists()) {
@@ -9071,8 +9085,8 @@ class MainActivity : AppCompatActivity() {
             val members = giftWindowMembers(root, scenes)
             if (members.isEmpty()) stopGiftOn(root, layer) else applyGiftMembers(root, layer, members)
         }
-        // 点歌 MV 层跟着可见窗包络走（换格/重建后不骑在空屏上）；层还在 = MV 正在播
-        if (karaoke.container != null) attachKaraokeLayer(31)
+        // 点歌 MV 层跟着可见窗包络走（换格/重建后不骑在空屏上）；正在播视频才重挂
+        if (karaoke.active && karaoke.videoOn) attachKaraokeLayer(true)
         if (giftMain.player != null || giftAux.player != null || karaoke.container != null) restackFxLayers()
     }
 
@@ -9177,7 +9191,7 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- 派对点歌（song_play / song_control，契约见 docs/control-actions.md §6） ----------------
 
-    /** 点歌队列 = 曲库目录里播放链认账的音视频，按文件名排序（31 出画面+声音，32 只出声） */
+    /** 点歌队列 = 曲库目录里播放链认账的音视频，按文件名排序（曲库 31~35：视频出画面+声音，音频只出声） */
     private fun songFilesOf(folderKey: String): List<File> {
         val dir = materialDirOf(folderKey) ?: return emptyList()
         return dir.listFiles()?.filter {
@@ -9185,12 +9199,46 @@ class MainActivity : AppCompatActivity() {
         }?.sortedBy { it.name } ?: emptyList()
     }
 
-    /** 监听器跟播放器只挂一次；回调都在 xvj-audio 线程，只更新快照 */
+    /** 起播队列顺序：PAD 传来的 queue 优先（置顶排在第一），本机一只都对不上才退回整夹排序 */
+    private fun songQueueOf(folderKey: String, wanted: List<String>): List<File> {
+        val local = songFilesOf(folderKey)
+        if (wanted.isEmpty()) return local
+        return wanted.mapNotNull { name -> local.firstOrNull { it.name == name } }
+            .distinctBy { it.name }
+            .ifEmpty { local }
+    }
+
+    /** 出不出画面只看扩展名：31~35 哪个夹里放的是视频就挂 MV 层，音频只出声 */
+    private fun isKaraokeVideo(name: String): Boolean = name.substringAfterLast('.', "").lowercase() in VIDEO_EXTS
+
+    /** 监听器跟播放器只挂一次；回调都在 xvj-audio 线程，只更新快照，动视图和收播一律转主线程 */
     private fun karaokeListener(p: ExoPlayer) = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
             if (karaoke.player !== p) return
-            karaoke.fileName = item?.localConfiguration?.uri?.lastPathSegment ?: ""
+            val name = item?.localConfiguration?.uri?.lastPathSegment ?: ""
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && !karaoke.loop) {
+                // 轮播关：这一支播完就收。播放器已经跳到下一支了，这里立刻把整段撤掉，别让画面留在下一首上
+                karaoke.playing = false
+                logToFile("点歌轮播已关：$name 播完即收", "INFO", "PLAYBACK", "SONG")
+                runOnUiThread { if (karaoke.active) stopKaraoke() }
+                return
+            }
+            karaoke.fileName = name
             karaoke.positionMs = 0L
+            karaoke.durationMs = 0L
+            // 一个夹里视频音频可能混着放，画面层按这一支的扩展名翻
+            val video = isKaraokeVideo(name)
+            if (video != karaoke.videoOn) {
+                karaoke.videoOn = video
+                runOnUiThread { attachKaraokeLayer(video) }
+            }
+        }
+
+        override fun onPlaybackStateChanged(state: Int) {
+            if (karaoke.player !== p || state != Player.STATE_ENDED) return
+            // 队列见底（轮播关时播到最后一支）：账清干净，别让 PAD 以为还在播
+            karaoke.playing = false
+            runOnUiThread { if (karaoke.active) stopKaraoke() }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -9218,12 +9266,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * MV 视频层（主线程）：31 才挂，盖主屏可见素材窗的包络矩形（与礼物同口径），没有可见窗兜底整屏；
-     * 非 31 或没有主屏根时收层，并把画面从播放器上摘掉。层级由 restackFxLayers 统一排在礼物之上、频闪之下。
+     * MV 视频层（主线程）：只在当前这支是视频时挂，盖主屏可见素材窗的包络矩形（与礼物同口径），没有可见窗兜底整屏；
+     * 不想出画面（或没有主屏根）时收层，并把画面从播放器上摘掉。层级由 restackFxLayers 统一排在礼物之上、频闪之下。
+     * videoOn 只由文件扩展名决定，这里不反写它：主屏根暂时不在时，refreshGiftLayout 会照这个意图重试挂层。
      */
-    private fun attachKaraokeLayer(folder: Int) {
+    private fun attachKaraokeLayer(video: Boolean) {
         val root = flSurface
-        if (folder != 31 || root == null || root.width <= 0) {
+        if (!video || root == null || root.width <= 0) {
             detachKaraokeLayer()
             val p = karaoke.player
             if (p != null) karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
@@ -9286,18 +9335,20 @@ class MainActivity : AppCompatActivity() {
         karaoke.container = null
     }
 
-    /** PAD 点歌起播（主线程）：整夹入队后全部播放器调用转 xvj-audio 线程落地，成功才回执 */
-    private fun startSong(folderKey: String, folder: Int, filename: String, cmdId: String) {
+    /** PAD 点歌起播（主线程）：按 PAD 的队列序入队后全部播放器调用转 xvj-audio 线程落地，成功才回执 */
+    private fun startSong(folderKey: String, folder: Int, filename: String, cmdId: String, wanted: List<String> = emptyList()) {
         if (exited) {
             publishAck(cmdId, false, "OFFLINE")
             return
         }
-        if (folder != 31 && folder != 32) {
-            logToFile("点歌被拒：folder=$folder 不在曲库（31/32）", "WARN", "PLAYBACK", "SONG")
+        if (folder !in 31..35) {
+            logToFile("点歌被拒：folder=$folder 不在曲库（31~35）", "WARN", "PLAYBACK", "SONG")
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        val queue = songFilesOf(folderKey)
+        var queue = songQueueOf(folderKey, wanted)
+        // PAD 的视图比本机新（或 queue 与 material 不同源）时，点位对不上就退回整夹，别因排序失败拒播
+        if (queue.none { it.name == filename }) queue = songFilesOf(folderKey)
         val idx = queue.indexOfFirst { it.name == filename }
         if (idx < 0) {
             logToFile("点歌起播失败：$folderKey 里没有 $filename（本机 ${queue.size} 只）", "WARN", "PLAYBACK", "SONG")
@@ -9305,7 +9356,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         karaoke.folderKey = folderKey
-        attachKaraokeLayer(folder)
+        karaoke.videoOn = isKaraokeVideo(queue[idx].name)
+        attachKaraokeLayer(karaoke.videoOn)
         val items = queue.map { MediaItem.fromUri(Uri.fromFile(it)) }
         val texture = karaoke.surface?.surfaceTexture
         // 连点场景：stop 可能已在这条命令进队后才被处理，token 不一致就不能再把它播回来
@@ -9320,7 +9372,7 @@ class MainActivity : AppCompatActivity() {
                 karaoke.player = np
                 np.addListener(karaokeListener(np))
             }
-            p.repeatMode = Player.REPEAT_MODE_ALL
+            p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
             p.volume = karaoke.volume
             p.setMediaItems(items)
             p.seekTo(idx, 0L)
@@ -9347,7 +9399,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 点歌传输控制（主线程入口）：pause/resume/next/prev/volume/seek 转 xvj-audio 线程落地后回执；stop 主线程直接收 */
+    /** 点歌传输控制（主线程入口）：pause/resume/next/prev/volume/seek/loop 转 xvj-audio 线程落地后回执；stop 主线程直接收 */
     private fun controlSong(op: String, value: Double, cmdId: String) {
         if (exited) {
             publishAck(cmdId, false, "OFFLINE")
@@ -9409,13 +9461,22 @@ class MainActivity : AppCompatActivity() {
                     p.seekTo(ms)
                     karaoke.positionMs = ms
                 }
+                "loop" -> {
+                    // 轮播：1=整夹连播（REPEAT_MODE_ALL），0=播完当前这支就收（见 karaokeListener 的 AUTO 分支）
+                    if (value != 0.0 && value != 1.0) {
+                        publishAck(cmdId, false, "CONFLICT")
+                        return@post
+                    }
+                    karaoke.loop = value == 1.0
+                    p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
+                }
                 else -> {
                     logToFile("点歌控制被拒：未知 op=$op", "WARN", "PLAYBACK", "SONG")
                     publishAck(cmdId, false, "CONFLICT")
                     return@post
                 }
             }
-            logToFile("点歌控制：$op${if (op == "volume" || op == "seek") " $value" else ""}", "INFO", "PLAYBACK", "SONG")
+            logToFile("点歌控制：$op${if (op == "volume" || op == "seek" || op == "loop") " $value" else ""}", "INFO", "PLAYBACK", "SONG")
             publishAck(cmdId, true)
         }
     }
@@ -9429,6 +9490,7 @@ class MainActivity : AppCompatActivity() {
         karaoke.positionMs = 0L
         karaoke.durationMs = 0L
         karaoke.folderKey = ""
+        karaoke.videoOn = false
         detachKaraokeLayer()
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         karaokeTick = null
