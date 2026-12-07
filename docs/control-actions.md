@@ -48,7 +48,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 | action | 参数 | 落点 | 备注 |
 | --- | --- | --- | --- |
-| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` all/main/second | `all`（PAD 0.1.29 起默认）：主副两块根上找同目录的在播窗口（共享组取基准）各换一次，没给共享组的成员随基准一起变；`main/second` 只给旧版 PAD 用 | 只换 playlist，不开第二路解码；同目录没有素材窗时退回该屏通用素材窗；各屏都没可播窗才回 `CONFLICT`；落点账（`videoSurfaces.folderKey`）改记到点播那一格，之后切格/重建/墙板照常恢复成本格轮播 |
+| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` all/main/second | `all`（PAD 0.1.29 起默认）：主副两块根上找同目录的在播窗口（共享组取基准）各换一次，没给共享组的成员随基准一起变；`main/second` 只给旧版 PAD 用 | 只换 playlist，不开第二路解码；同目录没有素材窗时退回该屏通用素材窗；各屏都没可播窗才回 `CONFLICT`；落点账（`videoSurfaces.folderKey`）改记到点播那一格，之后切格/重建/墙板照常恢复成本格轮播；**派对点歌正在放 MV 时点素材：MV 画面让位（点歌不收起、声音继续，下一次 `song_play` 再挂回画面，2026-12-07 老板口径）** |
 | `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一路 luma-key 解码，按该屏可见的 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成 | 隐藏或禁用窗不出礼物；播完或 12s 自动收层；墙板全关中回 `BUSY` |
 | `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR/BOUNCE/STROBE_COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR、BOUNCE、STROBE_COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |
@@ -135,4 +135,5 @@ COLOR 的 1/2/4/5/6 会先把素材与 LOGO 去色，再按目标色做**线性�
   - **全开/全关码不收点歌**——那两个码的语义一直是"覆盖层、播放不停"，命中即 return，走不到这里；
   - PAD 自己按「切歌/下一支」不受影响，那是点歌内部的推进。
   PAD 侧配套：派对页播放中每 15s 借本地播放头的节拍补校一次 `GET /api/pad/song`，否则盒子被墙板按停后进度条会一直空转（刚点完歌的 40s 保护窗照旧，最迟一两拍内认回「待机」）。
+- **素材点播让位画面（2026-12-07 老板口径「播 MTV 的时候，点 DJ 素材要能切过去」）**：MV 层盖在素材窗之上，`apply_material` 只换底下那一路的话现场看起来"点了没反应"。口径 = **点歌正在放视频就摘 MV 画面、声音照放**（素材点播不收歌），`karaoke.screenOff` 记住这次让位：换格/重建等所有重挂入口都越过它，直到下一次 `song_play` 才把画面挂回；`stopKaraoke` 一并清零。墙板那条老口径不变——有效切格仍是画面声音一起收。
 - **PAD 的「结束派对」键（2026-12-04 老板加）**：走的是同一条 `song_control(stop)`，设备端零改动——`stopKaraoke()` 已经把 MV 画面与音乐一起收，素材窗照旧。两步确认（第一下点亮红面、3s 内第二下才算数）纯在 PAD 侧，盒子只认最终那一条命令。

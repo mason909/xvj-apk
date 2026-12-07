@@ -450,6 +450,11 @@ class MainActivity : AppCompatActivity() {
         @Volatile var loop: Boolean = false
         /** 当前这支是否出画面（视频扩展名）：主线程读写，换曲时跟着 fileName 一起翻 */
         @Volatile var videoOn: Boolean = false
+        /**
+         * MV 画面让位（2026-12-07 老板口径）：素材点播要看到素材，但点歌不收——声音继续，画面先收掉，
+         * 直到下一次 song_play 才挂回。挂层入口统一看这个闸，换格/重建的重挂同样不越过它。
+         */
+        @Volatile var screenOff: Boolean = false
         /** 最近一帧 MV 上屏的时刻（主线程写、xvj-audio 读）：定格检测的锚 */
         @Volatile var frameAt: Long = 0L
         /** 这一支是否已经出过帧：首帧另给宽限（台架实测 prepare 后首帧可超 3s，不能当定格） */
@@ -8973,6 +8978,9 @@ class MainActivity : AppCompatActivity() {
                 logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
             }
             picks.forEach { playMaterialIn(it, file, folderKey, filename) }
+            // 先让 MV 层收画面，再动点歌屏显隐：显隐会触发重挂，重挂闸门就是 screenOff。
+            // 只有素材真落到主屏（MV 所在那块）才让位；副屏单独点播不碰主屏的点歌画面
+            if (picks.any { rootOfWinView(it) === flSurface }) karaokeYieldScreen()
             // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
             // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
@@ -8996,6 +9004,7 @@ class MainActivity : AppCompatActivity() {
                 "INFO", "PLAYBACK", "MATERIAL")
         }
         playMaterialIn(winId, file, folderKey, filename)
+        if (rootOfWinView(winId) === flSurface) karaokeYieldScreen()
         applyHdmiVisibility(appliedScenes, listOf(folderKey))
         publishAck(cmdId, true)
         sendStatus("online")
@@ -9034,6 +9043,17 @@ class MainActivity : AppCompatActivity() {
         }
         logToFile("素材点播：$folderKey/$filename → 窗口 $winId（$screen）",
             "INFO", "PLAYBACK", "MATERIAL")
+    }
+
+    /**
+     * 素材点播时 MV 画面让位（2026-12-07 老板口径）：MV 层盖在素材窗之上，不摘就是"点了像没点"；
+     * 但点歌不收起（素材点播不收歌）——只摘画面，声音照放，下一次 song_play 把画面挂回来。
+     */
+    private fun karaokeYieldScreen() {
+        if (!karaoke.active || !karaoke.videoOn || karaoke.screenOff) return
+        karaoke.screenOff = true
+        attachKaraokeLayer(false)
+        logToFile("素材点播：MV 画面让位（点歌声音继续，${karaoke.fileName}）", "INFO", "PLAYBACK", "MATERIAL")
     }
 
     /** PAD 送礼：每块屏一路 luma-key 解码，画布按该屏可见窗口逐扇排布；播完/12s 自动收层 */
@@ -9417,7 +9437,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun attachKaraokeLayer(video: Boolean) {
         val root = flSurface
-        if (!video || root == null || root.width <= 0) {
+        // screenOff = 素材点播已让位：videoOn 仍是 true（声音在放），但画面不再挂回去
+        if (!video || karaoke.screenOff || root == null || root.width <= 0) {
             detachKaraokeLayer()
             val p = karaoke.player
             if (p != null) karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
@@ -9519,6 +9540,8 @@ class MainActivity : AppCompatActivity() {
         }
         karaoke.folderKey = folderKey
         karaoke.videoOn = isKaraokeVideo(queue[idx].name)
+        // 重新点歌 = 把 MV 画面请回来（素材点播让位过的那次到这里结束）
+        karaoke.screenOff = false
         karaoke.frameAt = SystemClock.elapsedRealtime()
         karaoke.frameSeen = false
         karaoke.healStep = 0
@@ -9676,6 +9699,7 @@ class MainActivity : AppCompatActivity() {
         karaoke.durationMs = 0L
         karaoke.folderKey = ""
         karaoke.videoOn = false
+        karaoke.screenOff = false
         karaoke.frameAt = 0L
         karaoke.frameSeen = false
         karaoke.healStep = 0
