@@ -198,6 +198,8 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.net.Uri
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.TextureView
 import org.json.JSONArray
 import com.xvj.app.databinding.ActivityMainBinding
@@ -424,16 +426,15 @@ class MainActivity : AppCompatActivity() {
      * 派对点歌（song_play/song_control，契约见 docs/control-actions.md §6）：
      * 一只带音频专用播放器（buildExoPlayer(withAudio=true)，落在 xvj-audio 线程，#348 防线），队列连播。
      * 31~35 = 五大板块曲库（MTV/前场/中场/后场/定制），夹内按扩展名定画面：视频挂 MV 层、音频只出声。
-     * 线程口径：container/surface 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
+     * 线程口径：container/surfaceView 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
      * 靠 token + 引用比对作废在途回调）；active/fileName/进度快照跨线程，全部 @Volatile。
      */
     private class KaraokeState {
         var container: FrameLayout? = null
-        var surface: TextureView? = null
-        /** 给播放器用的画面 Surface（xvj-audio 线程独占）：同一块 SurfaceTexture 只包一层，重挂/换曲复用 */
-        var videoSurface: Surface? = null
-        /** videoSurface 包的是哪块纹理：TextureView 重建后纹理换了才重造 Surface */
-        var videoSt: SurfaceTexture? = null
+        /** MV 的独立硬件画布：SurfaceFlinger 直接合成，不再让整窗 HWUI 每帧重绘这块画布（冷启动首帧慢的根） */
+        @Volatile var surfaceView: SurfaceView? = null
+        /** 画布当前那块 Surface：holder 给的生命周期，不归我们 release；xvj-audio 线程按它挂播放器 */
+        @Volatile var videoSurface: Surface? = null
         @Volatile var player: ExoPlayer? = null
         @Volatile var folderKey: String = ""
         /** 换代计数：收播/重新起播后旧的延迟任务与回调一律作废 */
@@ -9306,10 +9307,10 @@ class MainActivity : AppCompatActivity() {
      * MV 定格看护（xvj-audio 线程）：视频在播、连续 KARAOKE_STALL_MS 却没有新帧上屏，就是解码侧卡住画面定格。
      * 首帧另给 KARAOKE_FIRST_FRAME_MS 宽限：台架实测起播后首帧可超 3s（4K 素材窗与 HDMI 采集抢 VPU），不能当定格。
      * 两档递进——先按当前位置关键帧重解，再重挂画面换一块 Surface；台架 #400 实测前者救得回来、后者挡不住。
-     * 两档用尽仍未出帧只记一次账，真出帧时 onSurfaceTextureUpdated 把档位翻回 0。
+     * 两档用尽仍未出帧只记一次账，真出帧时 onKaraokeFrameRendered 把档位翻回 0。
      */
     private fun healKaraokeStall(p: ExoPlayer) {
-        if (!karaoke.videoOn || karaoke.surface == null || !p.isPlaying) return
+        if (!karaoke.videoOn || karaoke.surfaceView == null || !p.isPlaying) return
         val now = SystemClock.elapsedRealtime()
         val stalled = now - karaoke.frameAt
         if (stalled < (if (karaoke.frameSeen) KARAOKE_STALL_MS else KARAOKE_FIRST_FRAME_MS)) {
@@ -9331,14 +9332,13 @@ class MainActivity : AppCompatActivity() {
             p.seekTo(p.currentPosition)
             logToFile("MV 定格 ${stalled}ms：关键帧重解自愈", "WARN", "PLAYBACK", "SONG")
         } else {
-            // TextureView 只在主线程碰：先回主线程取纹理，再把重挂转回 xvj-audio（播放器线程）
+            // holder 只能在主线程碰：先回主线程取 Surface，再把重挂转回 xvj-audio（播放器线程）
             runOnUiThread {
-                val st = karaoke.surface?.surfaceTexture
-                if (st == null) return@runOnUiThread
+                val s = karaoke.surfaceView?.holder?.surface
+                if (s == null || !s.isValid) return@runOnUiThread
                 karaokeHandler.post {
                     if (karaoke.player !== p) return@post
-                    val s = karaokeSurfaceFor(st) ?: return@post
-                    // 同一块纹理也要先摘再挂：重挂的用意就是逼渲染器重新绑定
+                    // 同一块 Surface 也要先摘再挂：重挂的用意就是逼渲染器重新绑定
                     p.setVideoSurface(null)
                     p.setVideoSurface(s)
                 }
@@ -9347,22 +9347,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * xvj-audio 线程：把一块 SurfaceTexture 包成 Surface（同一块纹理只包一层，重挂/换曲复用）。
-     * 纹理已经换了（TextureView 重建）才重造；旧 Surface 已失效就顺手放掉——ExoPlayer 不接管所有权。
-     */
-    private fun karaokeSurfaceFor(st: SurfaceTexture): Surface? {
-        val cur = karaoke.videoSurface
-        if (karaoke.videoSt === st && cur != null && cur.isValid) return cur
-        if (cur != null && !cur.isValid) runCatching { cur.release() }
-        val s = runCatching { Surface(st) }.getOrNull()
-        if (s == null) {
-            logToFile("MV 画面换 Surface 失败：纹理已释放", "WARN", "PLAYBACK", "SONG")
-            return null
-        }
-        karaoke.videoSt = st
-        karaoke.videoSurface = s
-        return s
+    /** MV 每渲染一帧（xvj-audio 线程）：重起定格账；这套回调不经过 HWUI，帧到了就是真上屏 */
+    private fun onKaraokeFrameRendered() {
+        karaoke.frameAt = SystemClock.elapsedRealtime()
+        karaoke.frameSeen = true
+        karaoke.healStep = 0
     }
 
     /**
@@ -9394,54 +9383,60 @@ class MainActivity : AppCompatActivity() {
         }) ?: intArrayOf(0, 0, root.width, root.height)
         val container = karaoke.container?.takeIf { it.parent === root } ?: run {
             detachKaraokeLayer()
-            val tv = TextureView(this)
-            tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    karaoke.frameAt = SystemClock.elapsedRealtime()
-                    // 新纹理还没出过帧：按首帧宽限算，别拿 3s 定格预算裁它
-                    karaoke.frameSeen = false
-                    karaoke.healStep = 0
-                    val p = karaoke.player ?: return
-                    karaokeHandler.post {
-                        if (karaoke.player === p) karaokeSurfaceFor(st)?.let { p.setVideoSurface(it) }
+            // 挖洞按视图层级发生：比这层先画的素材窗在包络内被清空，比它后画的频闪/黑布/黑幕照常压在上面
+            // —— 与 restackFxLayers 的顺序天然对齐。媒体叠层位（media overlay）保证它盖过 PlayerView 这类默认底层的 SurfaceView。
+            val sv = SurfaceView(this).apply {
+                setZOrderMediaOverlay(true)
+                // 派对 MV 就是 1080p 片源：缓冲钉在片源分辨率，别按 4K 包络开三块大缓冲（台架内存只剩一百多 MB）
+                holder.setFixedSize(1920, 1080)
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(h: SurfaceHolder) {
+                        karaoke.frameAt = SystemClock.elapsedRealtime()
+                        karaoke.frameSeen = false
+                        karaoke.healStep = 0
+                        val s = h.surface
+                        karaoke.videoSurface = s
+                        val p = karaoke.player ?: return
+                        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(s) }
                     }
-                }
 
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
-                    // 解码器真送了一帧上屏，定格账就此翻篇
-                    karaoke.frameAt = SystemClock.elapsedRealtime()
-                    karaoke.frameSeen = true
-                    karaoke.healStep = 0
-                }
+                    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    val p = karaoke.player ?: return true
-                    karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
-                    return true
-                }
+                    override fun surfaceDestroyed(h: SurfaceHolder) {
+                        if (karaoke.videoSurface === h.surface) karaoke.videoSurface = null
+                        val p = karaoke.player ?: return
+                        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+                    }
+                })
             }
             val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
-            c.addView(tv, FrameLayout.LayoutParams(
+            c.addView(sv, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            root.addView(c, FrameLayout.LayoutParams(1, 1).apply { gravity = Gravity.TOP or Gravity.START })
+            root.addView(c, FrameLayout.LayoutParams(bbox[2], bbox[3]).apply {
+                leftMargin = bbox[0]
+                topMargin = bbox[1]
+                gravity = Gravity.TOP or Gravity.START
+            })
             karaoke.container = c
-            karaoke.surface = tv
+            karaoke.surfaceView = sv
             c
         }
         val params = container.layoutParams as FrameLayout.LayoutParams
-        params.leftMargin = bbox[0]
-        params.topMargin = bbox[1]
-        params.width = bbox[2]
-        params.height = bbox[3]
-        params.gravity = Gravity.TOP or Gravity.START
-        container.layoutParams = params
+        if (params.leftMargin != bbox[0] || params.topMargin != bbox[1] ||
+            params.width != bbox[2] || params.height != bbox[3]
+        ) {
+            params.leftMargin = bbox[0]
+            params.topMargin = bbox[1]
+            params.width = bbox[2]
+            params.height = bbox[3]
+            container.layoutParams = params
+        }
         restackFxLayers()
     }
 
     private fun detachKaraokeLayer() {
-        karaoke.surface?.surfaceTextureListener = null
-        karaoke.surface = null
+        karaoke.surfaceView = null
+        karaoke.videoSurface = null
         karaoke.container?.let { ((it.parent as? ViewGroup) ?: flSurface)?.removeView(it) }
         karaoke.container = null
     }
@@ -9473,7 +9468,6 @@ class MainActivity : AppCompatActivity() {
         karaoke.healStep = 0
         attachKaraokeLayer(karaoke.videoOn)
         val items = queue.map { MediaItem.fromUri(Uri.fromFile(it)) }
-        val texture = karaoke.surface?.surfaceTexture
         // 连点场景：stop 可能已在这条命令进队后才被处理，token 不一致就不能再把它播回来
         val token = karaoke.token
         karaokeHandler.post {
@@ -9485,6 +9479,8 @@ class MainActivity : AppCompatActivity() {
             val p = karaoke.player ?: buildExoPlayer(withAudio = true).also { np ->
                 karaoke.player = np
                 np.addListener(karaokeListener(np))
+                // 帧账走渲染回调：每渲染一帧就记一次，不依赖任何视图的刷屏回调
+                np.setVideoFrameMetadataListener { _, _, _, _ -> onKaraokeFrameRendered() }
             }
             p.repeatMode = if (karaoke.loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
             p.volume = karaoke.volume
@@ -9492,7 +9488,8 @@ class MainActivity : AppCompatActivity() {
             p.seekTo(idx, 0L)
             p.prepare()
             p.playWhenReady = true
-            if (texture != null) karaokeSurfaceFor(texture)?.let { p.setVideoSurface(it) }
+            // 画布 Surface 可能先于/晚于这段起播落地（surfaceCreated 是异步的），两边都挂了同一块，谁先到都接得上
+            karaoke.videoSurface?.takeIf { it.isValid }?.let { p.setVideoSurface(it) }
             if (token != karaoke.token) {
                 // 起播途中收播已生效：就地放掉，不留 active 残账
                 runCatching { p.release() }
@@ -9625,10 +9622,6 @@ class MainActivity : AppCompatActivity() {
         karaoke.player = null
         karaokeHandler.post {
             if (p != null) runCatching { p.release() }
-            // 播放器放掉之后才是放 Surface 的安全时刻：ExoPlayer 不接管所有权，这层缓存要自己收
-            karaoke.videoSurface?.let { runCatching { it.release() } }
-            karaoke.videoSurface = null
-            karaoke.videoSt = null
         }
     }
 

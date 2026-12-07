@@ -192,21 +192,22 @@ test('MV 定格看护：视频在播却连续没有新帧上屏 → 先按当前
   assert.match(main, /@Volatile var frameSeen: Boolean = false/);
   assert.match(main, /@Volatile var healStep: Int = 0/);
   assert.match(main, /@Volatile var healAt: Long = 0L/);
-  // 帧账由主线程在 onSurfaceTextureUpdated 记（原来是空壳，定格只能靠肉眼发现），出帧即认为这一支已活
-  assert.match(main, /override fun onSurfaceTextureUpdated\(st: SurfaceTexture\) \{[\s\S]{0,200}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = true[\s\S]{0,120}karaoke\.healStep = 0/);
+  // 帧账由渲染回调记（xvj-audio 线程），不依赖任何视图的刷屏回调，出帧即认为这一支已活
+  assert.match(main, /np\.setVideoFrameMetadataListener \{ _, _, _, _ -> onKaraokeFrameRendered\(\) \}/);
+  assert.match(main, /private fun onKaraokeFrameRendered\(\) \{\s*\n\s*karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)\s*\n\s*karaoke\.frameSeen = true\s*\n\s*karaoke\.healStep = 0/);
   // 看护只在「该出画面的这支真的在播」时开口，纯点歌（音频）与暂停都不插手
-  assert.match(heal, /if \(!karaoke\.videoOn \|\| karaoke\.surface == null \|\| !p\.isPlaying\) return/);
+  assert.match(heal, /if \(!karaoke\.videoOn \|\| karaoke\.surfaceView == null \|\| !p\.isPlaying\) return/);
   // 首帧另给宽限：台架实测冷启动首帧可超 3s（4K 素材窗与 HDMI 采集抢 VPU），别把起播判成定格
   assert.match(heal, /if \(stalled < \(if \(karaoke\.frameSeen\) KARAOKE_STALL_MS else KARAOKE_FIRST_FRAME_MS\)\) \{\s*\n\s*karaoke\.healStep = 0\s*\n\s*return/);
   assert.match(heal, /if \(now - karaoke\.healAt < KARAOKE_STALL_MS\) return/);
   // 台架 #400 实测：重挂 Surface 挡不住定格，按当前位置重解才救回来 ⇒ 重解在前
   const seekFirst = heal.search(/if \(step == 0\) \{[\s\S]{0,120}p\.seekTo\(p\.currentPosition\)/);
-  // 重挂要把纹理周转回主线程再回播放器线程，还统一走 karaokeSurfaceFor 的 Surface 缓存
-  const reattachSecond = heal.search(/\}\s*else \{[\s\S]{0,900}runOnUiThread \{[\s\S]{0,300}karaokeHandler\.post \{[\s\S]{0,300}karaokeSurfaceFor\(st\)[\s\S]{0,200}p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(s\)/);
+  // 重挂要把 Surface 周转回主线程再回播放器线程：holder 只许主线程碰
+  const reattachSecond = heal.search(/\}\s*else \{[\s\S]{0,500}runOnUiThread \{[\s\S]{0,250}karaoke\.surfaceView\?\.holder\?\.surface[\s\S]{0,250}karaokeHandler\.post \{[\s\S]{0,250}p\.setVideoSurface\(null\)\s*\n\s*p\.setVideoSurface\(s\)/);
   assert.ok(seekFirst >= 0 && reattachSecond > seekFirst, '两档顺序：先关键帧重解、后重挂画面');
-  // TextureView 只能在主线程碰：取纹理必须在 runOnUiThread 里，Surface 只由 karaokeSurfaceFor 造
-  assert.match(heal, /runOnUiThread \{\s*\n\s*val st = karaoke\.surface\?\.surfaceTexture/);
-  assert.doesNotMatch(heal, /Surface\(st\)/);
+  // holder 只能在主线程碰：取 Surface 必须在 runOnUiThread 里；旧的 TextureView Surface 缓存整层已删
+  assert.match(heal, /runOnUiThread \{\s*\n\s*val s = karaoke\.surfaceView\?\.holder\?\.surface/);
+  assert.doesNotMatch(main, /karaokeSurfaceFor/);
   // 两档用尽就停手，只记一次 ERROR，不能变成每秒折腾播放器
   assert.match(heal, /if \(step >= 2\) \{[\s\S]*if \(step == 2\) \{[\s\S]*karaoke\.healStep = 3[\s\S]*两档用尽仍未出帧/);
   assert.match(tick, /healKaraokeStall\(p\)/);
@@ -216,21 +217,25 @@ test('定格账四处复位：起播、换曲、收播、纹理重建都重新�
   assert.match(startSong, /karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
   assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
   assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
-  // TextureView 重建（隐藏再显示）后纹理换了一块：按首帧重新宽限，否则新纹理会被当成定格
-  assert.match(attach, /override fun onSurfaceTextureAvailable\(st: SurfaceTexture, w: Int, h: Int\) \{[\s\S]{0,120}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
+  // SurfaceView 的 Surface 新生（重建/重挂）后同样按首帧重新宽限
+  assert.match(attach, /override fun surfaceCreated\(h: SurfaceHolder\) \{\s*\n\s*karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
 });
 
-test('Surface 缓存生命周期：同一块纹理只包一层，播放器 release 之后才 release（ExoPlayer 不接管所有权）', () => {
-  const surf = method('karaokeSurfaceFor');
+test('MV 画布：SurfaceView 走独立硬件合成（冷启动首帧不再等 HWUI 整窗重绘）；Surface 归 holder 不归我们 release', () => {
   const karaokeState = main.slice(main.indexOf('private class KaraokeState'), main.indexOf('private class KaraokeState') + 1200);
-  assert.match(karaokeState, /var videoSurface: Surface\? = null/);
-  assert.match(karaokeState, /var videoSt: SurfaceTexture\? = null/);
-  // 命中缓存直接复用；纹理换了/旧 Surface 失效才重造，失效的旧 Surface 由我们自己收
-  assert.match(surf, /if \(karaoke\.videoSt === st && cur != null && cur\.isValid\) return cur/);
-  assert.match(surf, /if \(cur != null && !cur\.isValid\) runCatching \{ cur\.release\(\) \}/);
-  assert.match(surf, /val s = runCatching \{ Surface\(st\) \}\.getOrNull\(\)/);
-  // 收播：先放播放器、再放缓存 Surface（顺序反了会和渲染器抢同一个 buffer）
-  assert.match(stop, /p\.release\(\)[\s\S]{0,200}karaoke\.videoSurface\?\.let \{ runCatching \{ it\.release\(\) \} \}[\s\S]{0,80}karaoke\.videoSurface = null[\s\S]{0,80}karaoke\.videoSt = null/);
+  assert.match(karaokeState, /var surfaceView: SurfaceView\? = null/);
+  assert.match(karaokeState, /@Volatile var videoSurface: Surface\? = null/);
+  assert.doesNotMatch(karaokeState, /var videoSt: SurfaceTexture\? = null/);
+  // 画布钉在片源分辨率（1080p），别按 4K 包络开三块大缓冲；媒体叠层位保证盖过 PlayerView 这类默认底层 SurfaceView
+  assert.match(attach, /val sv = SurfaceView\(this\)\.apply \{/);
+  assert.match(attach, /setZOrderMediaOverlay\(true\)/);
+  assert.match(attach, /holder\.setFixedSize\(1920, 1080\)/);
+  // 挂/摘 Surface 都在 xvj-audio 线程，靠 karaoke.player 引用比对作废在途回调
+  assert.match(attach, /surfaceCreated[\s\S]{0,500}p\.setVideoSurface\(s\)/);
+  assert.match(attach, /surfaceDestroyed[\s\S]{0,400}p\.setVideoSurface\(null\)/);
+  // 收播只放播放器：holder 给的 Surface 生命周期归 SurfaceView，这里不许 release
+  assert.match(stop, /karaokeHandler\.post \{\s*\n\s*if \(p != null\) runCatching \{ p\.release\(\) \}\s*\n\s*\}/);
+  assert.doesNotMatch(stop, /it\.release\(\)/);
 });
 
 test('心跳不会一站死掉：播放器暂时为空时只要还在点歌就继续排下一跳', () => {
