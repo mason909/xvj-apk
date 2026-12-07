@@ -250,8 +250,20 @@ test('心跳不会一站死掉：播放器暂时为空时只要还在点歌就�
   assert.match(tick, /if \(p == null\) \{[\s\S]*if \(karaoke\.active\) karaokeHandler\.postDelayed\(this, 1000L\)[\s\S]*return\n\s*\}/);
 });
 
-test('STATE_ENDED 兜底收播留账：以前静默消失，PAD 只看到点歌掉回待机', () => {
-  assert.match(listener, /state != Player\.STATE_ENDED\) return[\s\S]*logToFile\("点歌收播（播放队列见底 STATE_ENDED）"[\s\S]*runOnUiThread \{ if \(karaoke\.active\) stopKaraoke\(\) \}/);
+test('派对不冷场：队列见底先从头重播，连续见底超上限才收播；新点歌/收播清零续播账', () => {
+  const reviveIdx = listener.indexOf('allowKaraokeRevive()');
+  const stopIdx = listener.indexOf('runOnUiThread { if (karaoke.active) stopKaraoke() }');
+  assert.ok(reviveIdx > 0 && stopIdx > reviveIdx, '先续播、后收播');
+  assert.match(listener, /karaoke\.active && p\.mediaItemCount > 0 && allowKaraokeRevive\(\)[\s\S]{0,200}p\.seekTo\(0, 0L\)\s*\n\s*p\.play\(\)/);
+  assert.match(listener, /点歌续播：队列见底，从头重放/);
+  assert.match(listener, /点歌收播：队列见底且续播重试用尽/);
+  const allow = method('allowKaraokeRevive');
+  assert.match(allow, /now - karaoke\.reviveAt > KARAOKE_REVIVE_WINDOW_MS\) karaoke\.reviveCount = 0/);
+  assert.match(allow, /if \(karaoke\.reviveCount >= KARAOKE_REVIVE_MAX\) return false/);
+  assert.match(startSong, /karaoke\.active = true[\s\S]{0,160}karaoke\.reviveCount = 0/);
+  assert.match(stop, /karaoke\.reviveCount = 0/);
+  assert.match(main, /KARAOKE_REVIVE_WINDOW_MS = 60_000L/);
+  assert.match(main, /KARAOKE_REVIVE_MAX = 3/);
 });
 
 console.log(`\n${checks} karaoke regression checks passed`);

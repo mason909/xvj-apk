@@ -458,6 +458,9 @@ class MainActivity : AppCompatActivity() {
         @Volatile var healStep: Int = 0
         /** 上一次自愈动作的时刻：给上一档留出见效时间，别一秒连开三枪 */
         @Volatile var healAt: Long = 0L
+        /** 队列见底自动续播的记账：60s 内连续见底超过上限就认账收播，坏清单不无限空转 */
+        @Volatile var reviveAt: Long = 0L
+        @Volatile var reviveCount: Int = 0
     }
 
     private val karaoke = KaraokeState()
@@ -750,6 +753,9 @@ class MainActivity : AppCompatActivity() {
         private const val KARAOKE_STALL_MS = 3000L
         /** 首帧宽限：台架实测起播后首帧可超 3s（4K 素材窗与 HDMI 采集抢 VPU），别把冷启动判成定格 */
         private const val KARAOKE_FIRST_FRAME_MS = 8000L
+        /** 派对不冷场：队列见底就从头重放；同一窗口内连续见底超过上限才认账收播（坏清单防空转） */
+        private const val KARAOKE_REVIVE_WINDOW_MS = 60_000L
+        private const val KARAOKE_REVIVE_MAX = 3
         /** 派对曲库夹编号（31~35 = MTV/前场/中场/后场/定制），与服务端 PAD_SONG_FOLDERS 同口径 */
         val SONG_FOLDERS = setOf("31", "32", "33", "34", "35")
         /**
@@ -9268,6 +9274,19 @@ class MainActivity : AppCompatActivity() {
     /** 出不出画面只看扩展名：31~35 哪个夹里放的是视频就挂 MV 层，音频只出声 */
     private fun isKaraokeVideo(name: String): Boolean = name.substringAfterLast('.', "").lowercase() in VIDEO_EXTS
 
+    /**
+     * 队列见底自动续播的闸门（xvj-audio 线程）：窗口内第一次见底从 1 起算，超出窗口重新起算；
+     * 达到上限返回 false，交回调用方收播。新起播/收播都会把账清零。
+     */
+    private fun allowKaraokeRevive(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (now - karaoke.reviveAt > KARAOKE_REVIVE_WINDOW_MS) karaoke.reviveCount = 0
+        karaoke.reviveAt = now
+        if (karaoke.reviveCount >= KARAOKE_REVIVE_MAX) return false
+        karaoke.reviveCount += 1
+        return true
+    }
+
     /** 监听器跟播放器只挂一次；回调都在 xvj-audio 线程，只更新快照，动视图和收播一律转主线程 */
     private fun karaokeListener(p: ExoPlayer) = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
@@ -9292,8 +9311,20 @@ class MainActivity : AppCompatActivity() {
 
         override fun onPlaybackStateChanged(state: Int) {
             if (karaoke.player !== p || state != Player.STATE_ENDED) return
-            // 兜底：连播/单曲循环都让队列见底不了，真到 ENDED 只可能是清单空了或播放器坏了，账要清干净
-            logToFile("点歌收播（播放队列见底 STATE_ENDED）", "INFO", "PLAYBACK", "SONG")
+            // 派对不冷场（2026-12-07 老板口径）：队列见底就从头重放这一夹；
+            // 同一窗口内连续见底超过上限（清单全坏/播放器坏了）才认账收播，别无限空转
+            if (karaoke.active && p.mediaItemCount > 0 && allowKaraokeRevive()) {
+                logToFile("点歌续播：队列见底，从头重放 ${karaoke.folderKey}（第 ${karaoke.reviveCount} 次）", "INFO", "PLAYBACK", "SONG")
+                karaoke.playing = true
+                p.seekTo(0, 0L)
+                p.play()
+                return
+            }
+            if (karaoke.active) {
+                logToFile("点歌收播：队列见底且续播重试用尽（${KARAOKE_REVIVE_MAX} 次/${KARAOKE_REVIVE_WINDOW_MS / 1000}s）", "WARN", "PLAYBACK", "SONG")
+            } else {
+                logToFile("点歌收播（播放队列见底 STATE_ENDED）", "INFO", "PLAYBACK", "SONG")
+            }
             karaoke.playing = false
             runOnUiThread { if (karaoke.active) stopKaraoke() }
         }
@@ -9528,6 +9559,9 @@ class MainActivity : AppCompatActivity() {
             karaoke.durationMs = 0L
             karaoke.playing = true
             karaoke.active = true
+            // 新点歌从头起算续播账：上一场的见底次数不带进来
+            karaoke.reviveCount = 0
+            karaoke.reviveAt = 0L
             // 提交之后再看一眼 token：收播恰好插在上面几行之间时，别把账重新置真（tick 会空转不休）
             if (token != karaoke.token) {
                 karaoke.active = false
@@ -9645,6 +9679,8 @@ class MainActivity : AppCompatActivity() {
         karaoke.frameAt = 0L
         karaoke.frameSeen = false
         karaoke.healStep = 0
+        karaoke.reviveCount = 0
+        karaoke.reviveAt = 0L
         detachKaraokeLayer()
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         karaokeTick = null
