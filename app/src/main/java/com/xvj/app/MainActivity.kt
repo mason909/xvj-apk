@@ -4768,8 +4768,9 @@ class MainActivity : AppCompatActivity() {
         reconnectScheduler.shutdownNow()
         // 发送线程收尾：quitSafely 会把已排队的最后几条（offline 状态）跑完再退
         mqttTxThread.quitSafely()
-        // 派对播放器线程同理：quitSafely 先把 stopKaraoke 排进去的 release 跑完
-        if (::audioThread.isInitialized) audioThread.quitSafely()
+        // 派对播放器线程同理：quitSafely 先把 stopKaraoke 排进去的 release 跑完；
+        // 没建过就别为了收尾把线程拉起来（audioThread 是 lazy）
+        if (audioThreadLazy.isInitialized()) audioThread.quitSafely()
     }
 
     /** 终端模式：吃掉返回键，不允许退出 */
@@ -7508,9 +7509,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var audioEnabledLogged = false
 
     /** 带音频的播放器共用这一条独立线程：见 buildExoPlayer 的 withAudio 说明 */
-    private val audioThread: HandlerThread by lazy {
+    private val audioThreadLazy = lazy {
         HandlerThread("xvj-audio", Process.THREAD_PRIORITY_AUDIO).apply { start() }
     }
+    private val audioThread: HandlerThread by audioThreadLazy
 
     /**
      * 本机所有 ExoPlayer 的统一出口：默认不装音频渲染器 + 收紧缓冲。
