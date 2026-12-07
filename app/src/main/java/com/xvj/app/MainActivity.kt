@@ -450,11 +450,6 @@ class MainActivity : AppCompatActivity() {
         @Volatile var loop: Boolean = false
         /** 当前这支是否出画面（视频扩展名）：主线程读写，换曲时跟着 fileName 一起翻 */
         @Volatile var videoOn: Boolean = false
-        /**
-         * MV 画面让位（2026-12-07 老板口径）：素材点播要看到素材，但点歌不收——声音继续，画面先收掉，
-         * 直到下一次 song_play 才挂回。挂层入口统一看这个闸，换格/重建的重挂同样不越过它。
-         */
-        @Volatile var screenOff: Boolean = false
         /** 最近一帧 MV 上屏的时刻（主线程写、xvj-audio 读）：定格检测的锚 */
         @Volatile var frameAt: Long = 0L
         /** 这一支是否已经出过帧：首帧另给宽限（台架实测 prepare 后首帧可超 3s，不能当定格） */
@@ -8978,9 +8973,12 @@ class MainActivity : AppCompatActivity() {
                 logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
             }
             picks.forEach { playMaterialIn(it, file, folderKey, filename) }
-            // 先让 MV 层收画面，再动点歌屏显隐：显隐会触发重挂，重挂闸门就是 screenOff。
-            // 只有素材真落到主屏（MV 所在那块）才让位；副屏单独点播不碰主屏的点歌画面
-            if (picks.any { rootOfWinView(it) === flSurface }) karaokeYieldScreen()
+            // 2026-12-07 新口径：切 VJ 素材 = 点歌画面与声音一起收（与墙板切格同语义），不再「让位留声」。
+            // 先收歌再动点歌屏显隐：重挂入口看 active 闸门，收过的不会因为显隐又挂回来
+            if (karaoke.active) {
+                stopKaraoke()
+                logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
+            }
             // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
             // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
@@ -9004,7 +9002,10 @@ class MainActivity : AppCompatActivity() {
                 "INFO", "PLAYBACK", "MATERIAL")
         }
         playMaterialIn(winId, file, folderKey, filename)
-        if (rootOfWinView(winId) === flSurface) karaokeYieldScreen()
+        if (karaoke.active) {
+            stopKaraoke()
+            logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
+        }
         applyHdmiVisibility(appliedScenes, listOf(folderKey))
         publishAck(cmdId, true)
         sendStatus("online")
@@ -9046,14 +9047,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 素材点播时 MV 画面让位（2026-12-07 老板口径）：MV 层盖在素材窗之上，不摘就是"点了像没点"；
-     * 但点歌不收起（素材点播不收歌）——只摘画面，声音照放，下一次 song_play 把画面挂回来。
+     * 结束派对收素材（2026-12-07 老板口径「结束派对键要对 VJ 素材也生效」）：
+     * 点播过的窗收回本格轮播，与墙板切格同口径（follow 窗按当前触发源解回）。
+     * 没有点播窗时什么都不动，返回是否真收过——点歌与素材都可能单独存在，stop 两边都要幂等。
      */
-    private fun karaokeYieldScreen() {
-        if (!karaoke.active || !karaoke.videoOn || karaoke.screenOff) return
-        karaoke.screenOff = true
-        detachKaraokeLayerSafely()
-        logToFile("素材点播：MV 画面让位（点歌声音继续，${karaoke.fileName}）", "INFO", "PLAYBACK", "MATERIAL")
+    private fun restoreOnDemandMaterials(): Boolean {
+        if (onDemandFolders.isEmpty()) return false
+        val scenes = appliedScenes ?: return false
+        var restored = 0
+        for (winId in onDemandFolders.keys.toList()) {
+            val folder = windowContentOf(scenes, winId)?.let { resolveWindowFolder(scenes, it, winId) }
+            if (folder != null) {
+                playFolderInWindow(winId, folder, scenes)
+                restored++
+            } else {
+                // HDMI / 配置里认不出的窗：没有"本格轮播"可回，只把点播账销掉
+                onDemandFolders.remove(winId)
+            }
+        }
+        if (restored > 0) {
+            logToFile("结束派对：点播素材收回本格轮播（$restored 扇窗）", "INFO", "PLAYBACK", "MATERIAL")
+            sendStatus("online")
+        }
+        return restored > 0
+    }
+
+    private fun windowContentOf(scenes: JSONObject, winId: String): JSONObject? {
+        for (k in listOf("A", "B")) {
+            val arr = scenes.optJSONObject(k)?.optJSONArray("windows") ?: continue
+            for (i in 0 until arr.length()) {
+                val w = arr.optJSONObject(i) ?: continue
+                if (w.optString("id") == winId) return w.optJSONObject("content")
+            }
+        }
+        return null
     }
 
     /** PAD 送礼：每块屏一路 luma-key 解码，画布按该屏可见窗口逐扇排布；播完/12s 自动收层 */
@@ -9437,8 +9464,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun attachKaraokeLayer(video: Boolean) {
         val root = flSurface
-        // screenOff = 素材点播已让位：videoOn 仍是 true（声音在放），但画面不再挂回去
-        if (!video || karaoke.screenOff || root == null || root.width <= 0) {
+        if (!video || root == null || root.width <= 0) {
             detachKaraokeLayerSafely()
             return
         }
@@ -9526,7 +9552,7 @@ class MainActivity : AppCompatActivity() {
             // 同线程再排一枚栅栏：轮到它时上面那枚 setVideoSurface 已经落到渲染器
             karaokeHandler.post {
                 runOnUiThread {
-                    // 让位期间可能又来了新点歌：只摘当初那块，别误摘新挂的层
+                    // 摘层与重挂可能交错（换曲/重建）：只摘当初那块，别误摘新挂的层
                     if (karaoke.surfaceView === sv) detachKaraokeLayer()
                 }
             }
@@ -9562,8 +9588,6 @@ class MainActivity : AppCompatActivity() {
         }
         karaoke.folderKey = folderKey
         karaoke.videoOn = isKaraokeVideo(queue[idx].name)
-        // 重新点歌 = 把 MV 画面请回来（素材点播让位过的那次到这里结束）
-        karaoke.screenOff = false
         karaoke.frameAt = SystemClock.elapsedRealtime()
         karaoke.frameSeen = false
         karaoke.healStep = 0
@@ -9629,14 +9653,17 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "OFFLINE")
             return
         }
-        // stop 幂等：墙板切格已经先把点歌收掉时，PAD 的「结束派对」不能被打回 OFFLINE（2026-12-07 台架复现）
+        // stop 幂等：墙板切格已经先把点歌收掉时，PAD 的「结束派对」不能被打回 OFFLINE（2026-12-07 台架复现）；
+        // 素材同理（2026-12-07 老板口径）：红键既收点歌也收点播素材，两边各自幂等
         if (op == "stop") {
-            if (karaoke.active) {
+            val songOn = karaoke.active
+            if (songOn) {
                 stopKaraoke()
                 logToFile("点歌收播（song_control stop）", "INFO", "PLAYBACK", "SONG")
             } else {
                 logToFile("点歌控制：当前没有在播的点歌，stop 按已收处理", "INFO", "PLAYBACK", "SONG")
             }
+            restoreOnDemandMaterials()
             publishAck(cmdId, true)
             return
         }
@@ -9721,7 +9748,6 @@ class MainActivity : AppCompatActivity() {
         karaoke.durationMs = 0L
         karaoke.folderKey = ""
         karaoke.videoOn = false
-        karaoke.screenOff = false
         karaoke.frameAt = 0L
         karaoke.frameSeen = false
         karaoke.healStep = 0
