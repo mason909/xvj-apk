@@ -9531,15 +9531,20 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "OFFLINE")
             return
         }
+        // stop 幂等：墙板切格已经先把点歌收掉时，PAD 的「结束派对」不能被打回 OFFLINE（2026-12-07 台架复现）
+        if (op == "stop") {
+            if (karaoke.active) {
+                stopKaraoke()
+                logToFile("点歌收播（song_control stop）", "INFO", "PLAYBACK", "SONG")
+            } else {
+                logToFile("点歌控制：当前没有在播的点歌，stop 按已收处理", "INFO", "PLAYBACK", "SONG")
+            }
+            publishAck(cmdId, true)
+            return
+        }
         if (!karaoke.active) {
             logToFile("点歌控制被拒：当前没有在播的点歌（op=$op）", "WARN", "PLAYBACK", "SONG")
             publishAck(cmdId, false, "OFFLINE")
-            return
-        }
-        if (op == "stop") {
-            stopKaraoke()
-            logToFile("点歌收播（song_control stop）", "INFO", "PLAYBACK", "SONG")
-            publishAck(cmdId, true)
             return
         }
         // 同 startSong：收播先到就先作废，别让控制命令把已收的播回来

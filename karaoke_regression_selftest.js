@@ -130,6 +130,13 @@ test('没在播点歌时控制回 OFFLINE；token 作废连点竞态', () => {
   assert.match(controlSong, /val token = karaoke\.token[\s\S]*karaokeHandler\.post \{[\s\S]*if \(token != karaoke\.token\)/);
 });
 
+test('stop 幂等：墙板先收掉点歌时，PAD 的结束派对仍回成功', () => {
+  const stopIdx = controlSong.indexOf('if (op == "stop")');
+  const activeIdx = controlSong.indexOf('if (!karaoke.active)');
+  assert.ok(stopIdx >= 0 && stopIdx < activeIdx, 'stop 分支必须在 active 闸门之前');
+  assert.match(controlSong, /if \(op == "stop"\) \{\s+if \(karaoke\.active\) \{\s+stopKaraoke\(\)[\s\S]*?\} else \{\s+logToFile\("点歌控制：当前没有在播的点歌，stop 按已收处理"[\s\S]*?publishAck\(cmdId, true\)/);
+});
+
 test('收播收干净：快照清零（含 videoOn）、摘层、播放器 release 转 xvj-audio 线程；单曲循环/音量偏好保留', () => {
   assert.match(stop, /karaoke\.token\+\+/);
   assert.match(stop, /karaoke\.active = false/);
