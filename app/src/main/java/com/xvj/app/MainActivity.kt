@@ -9052,7 +9052,7 @@ class MainActivity : AppCompatActivity() {
     private fun karaokeYieldScreen() {
         if (!karaoke.active || !karaoke.videoOn || karaoke.screenOff) return
         karaoke.screenOff = true
-        attachKaraokeLayer(false)
+        detachKaraokeLayerSafely()
         logToFile("素材点播：MV 画面让位（点歌声音继续，${karaoke.fileName}）", "INFO", "PLAYBACK", "MATERIAL")
     }
 
@@ -9439,9 +9439,7 @@ class MainActivity : AppCompatActivity() {
         val root = flSurface
         // screenOff = 素材点播已让位：videoOn 仍是 true（声音在放），但画面不再挂回去
         if (!video || karaoke.screenOff || root == null || root.width <= 0) {
-            detachKaraokeLayer()
-            val p = karaoke.player
-            if (p != null) karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+            detachKaraokeLayerSafely()
             return
         }
         val members = giftWindowMembers(root, appliedScenes)
@@ -9509,6 +9507,30 @@ class MainActivity : AppCompatActivity() {
             container.layoutParams = params
         }
         restackFxLayers()
+    }
+
+    /**
+     * 摘 MV 层（主线程）：必须先让播放器松开视频面、等这条落地后再摘视图。
+     * 反着来 Surface 先死，渲染器当场报 FAILED_RUNTIME_CHECK，播放器进错误态连音频一起停
+     * （#406 台架实测：让位瞬间 playing=false）。
+     */
+    private fun detachKaraokeLayerSafely() {
+        val p = karaoke.player
+        val sv = karaoke.surfaceView
+        if (p == null || sv == null) {
+            detachKaraokeLayer()
+            return
+        }
+        karaokeHandler.post {
+            if (karaoke.player === p) p.setVideoSurface(null)
+            // 同线程再排一枚栅栏：轮到它时上面那枚 setVideoSurface 已经落到渲染器
+            karaokeHandler.post {
+                runOnUiThread {
+                    // 让位期间可能又来了新点歌：只摘当初那块，别误摘新挂的层
+                    if (karaoke.surfaceView === sv) detachKaraokeLayer()
+                }
+            }
+        }
     }
 
     private fun detachKaraokeLayer() {
