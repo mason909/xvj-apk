@@ -22,6 +22,7 @@ function methodBody(name) {
 }
 
 const method = methodBody('applyRemoteMaterial');
+const status = methodBody('sendStatus');
 const windowOn = methodBody('materialWindowOn');
 const anyPlayerOn = methodBody('anyPlayerWindowOn');
 const playIn = methodBody('playMaterialIn');
@@ -120,6 +121,19 @@ test('整格轮播一装回就清掉点播账（含跟随窗）', () => {
 test('窗口全拆的两处一起清点播账', () => {
   const clears = source.match(/windowPlayers\.clear\(\)\s+videoSurfaces\.clear\(\)\s+onDemandFolders\.clear\(\)/g) || [];
   assert.equal(clears.length, 2, 'applySceneConfigs 与 releaseAllWindows 各一处');
+});
+
+test('心跳回传素材窗真值：每扇窗的在播夹/文件/是否点播', () => {
+  assert.match(status, /for \(\(winId, vs\) in videoSurfaces\)/);
+  assert.match(status, /put\("folder", folder\)/);
+  assert.match(status, /localConfiguration\?\.uri\?\.lastPathSegment/);
+  assert.match(status, /put\("on_demand", onDemandFolders\.containsKey\(winId\)\)/);
+  assert.match(status, /if \(wins\.length\(\) > 0\) put\("windows", wins\)/);
+});
+
+test('点播落地后立刻补发心跳，PAD 不必等 30s 才看到 LIVE 真值', () => {
+  const hits = method.match(/publishAck\(cmdId, true\)\s+sendStatus\("online"\)/g) || [];
+  assert.equal(hits.length, 2, 'all 与旧口径两条成功路径各一处');
 });
 
 console.log(`\n${passed} 项素材点播回归全部通过`);

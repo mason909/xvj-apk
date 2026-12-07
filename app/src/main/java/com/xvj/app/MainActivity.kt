@@ -3176,6 +3176,23 @@ class MainActivity : AppCompatActivity() {
                         put("loop", karaoke.loop)
                     })
                 }
+                // 素材窗真值（2026-12-07 老板口径）：PAD 的 LIVE/在播不能只靠命令回执乐观账，
+                // 墙板切格、轮播翻页之后它没有清账通道。每拍回传每扇窗此刻在播的夹与文件，
+                // PAD 按它整表校准（键 = 幕/窗口，值 = 夹/文件名）。
+                val wins = org.json.JSONArray()
+                for ((winId, vs) in videoSurfaces) {
+                    val folder = vs.folderKey
+                    if (folder.isEmpty()) continue
+                    val file = windowPlayers[winId]?.currentMediaItem
+                        ?.localConfiguration?.uri?.lastPathSegment.orEmpty()
+                    wins.put(JSONObject().apply {
+                        put("id", winId)
+                        put("folder", folder)
+                        if (file.isNotEmpty()) put("file", file)
+                        put("on_demand", onDemandFolders.containsKey(winId))
+                    })
+                }
+                if (wins.length() > 0) put("windows", wins)
                 put("timestamp", System.currentTimeMillis())
             }
             publishQos1(statusTopic, payload.toString().toByteArray())
@@ -8954,6 +8971,7 @@ class MainActivity : AppCompatActivity() {
             // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
             publishAck(cmdId, true)
+            sendStatus("online")
             return
         }
         val preferred: ViewGroup? = if (target == "second") auxRoot else flSurface
@@ -8974,6 +8992,7 @@ class MainActivity : AppCompatActivity() {
         playMaterialIn(winId, file, folderKey, filename)
         applyHdmiVisibility(appliedScenes, listOf(folderKey))
         publishAck(cmdId, true)
+        sendStatus("online")
     }
 
     /** 同目录、已有解码器的窗口里优先共享组基准，其次第一个 */
