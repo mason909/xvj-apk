@@ -24,12 +24,14 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
   "kind": "STROBE",
   "value": 8.0,
   "ts": 1764050000000,
-  "ttl_ms": 1500
+  "ttl_ms": 3000
 }
 ```
 
 - `cmd_id`：服务端生成、全局唯一。设备按 LRU 256 去重，重复下发直接回放上次回执。
 - `ts` + `ttl_ms`：`now - ts > ttl_ms` 直接回 `TIMEOUT`，不执行（断网积压的旧命令不能在现场突然生效）。
+  2026-12-07 起放宽到 3s：盒子板子 RTC 不保时、联网对表误差可达 1~2s，1.5s 窗口会把正常命令全判过期
+  （PAD 还会因此误报设备离线）。服务端等回执同步放宽到 3.2s。
 - 没有 `cmd_id` 的旧命令照常执行、不回执（管理台现有命令不受影响）。
 
 回执走 `xvj/device/<id>/ack`（qos1）：
