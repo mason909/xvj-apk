@@ -8917,10 +8917,16 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "OFFLINE")
             return
         }
+        // 试播=最高权限（2026-11-11 定调）：试播的还片监听/看门狗稍后会把刚落下的素材又换回旧播放表，先拒
+        if (previews.isNotEmpty()) {
+            logToFile("素材点播拒绝：试播进行中（试播=最高权限）", "WARN", "PLAYBACK", "MATERIAL")
+            publishAck(cmdId, false, "BUSY")
+            return
+        }
         val dir = materialDirOf(folderKey)
         val file = dir?.let { materialFileOf(it, filename) }
-        if (file == null || !file.exists()) {
-            logToFile("素材点播拒绝：找不到 $folderKey/$filename", "WARN", "PLAYBACK", "MATERIAL")
+        if (file == null || !file.exists() || file.extension.lowercase() !in VIDEO_EXTS) {
+            logToFile("素材点播拒绝：找不到可播视频 $folderKey/$filename", "WARN", "PLAYBACK", "MATERIAL")
             publishAck(cmdId, false, "CONFLICT")
             return
         }

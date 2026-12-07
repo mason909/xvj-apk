@@ -41,6 +41,19 @@ test('all 口径在主副两块根上各找同目录素材窗', () => {
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
 });
 
+test('试播进行中一律拒播，素材不抢试播画面', () => {
+  assert.match(method, /if \(previews\.isNotEmpty\(\)\) \{\s+logToFile\("素材点播拒绝：试播进行中（试播=最高权限）"/);
+  assert.match(method, /publishAck\(cmdId, false, "BUSY"\)/);
+  assert.ok(method.indexOf('previews.isNotEmpty()') < method.indexOf('materialDirOf(folderKey)'),
+    '试播判定必须在定位文件之前');
+  assert.ok(method.indexOf('previews.isNotEmpty()') < method.indexOf('playMaterialIn('),
+    '试播判定必须在任何换片之前');
+});
+
+test('点播只认视频扩展名，图片与未知格式保持 CONFLICT', () => {
+  assert.match(method, /!file\.exists\(\) \|\| file\.extension\.lowercase\(\) !in VIDEO_EXTS/);
+});
+
 test('同目录窗口优先共享组基准且只认有解码器的窗', () => {
   assert.match(windowOn, /it\.value\.folderKey == folderKey/);
   assert.match(windowOn, /rootOfWinView\(it\.key\) === root/);
