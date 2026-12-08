@@ -9345,6 +9345,10 @@ class MainActivity : AppCompatActivity() {
             karaoke.frameAt = SystemClock.elapsedRealtime()
             karaoke.frameSeen = false
             karaoke.healStep = 0
+            // 换歌（手动切歌/播完接下一支/单曲循环绕回）立刻补一发心跳：
+            // PAD 每 15s 的校准和 LIVE 回显读的是 devices.status_data，等 30s 定时心跳的话
+            // 快照最多落后一整首，校准会把旧歌拽回屏幕上，看着就是声画错位。
+            if (karaoke.active) statusHandler.post { sendStatus("online") }
             // 一个夹里视频音频可能混着放，画面层按这一支的扩展名翻
             val video = isKaraokeVideo(name)
             if (video != karaoke.videoOn) {
@@ -9644,6 +9648,8 @@ class MainActivity : AppCompatActivity() {
             logToFile("点歌起播：$folderKey/${queue[idx].name}（整夹 ${queue.size} 只，第 ${idx + 1} 首）",
                 "INFO", "PLAYBACK", "SONG")
             publishAck(cmdId, true)
+            // 起播这一刻 active 才置真，监听器里的换歌心跳会被闸门挡掉；这里补一发，快照立刻带上新歌
+            statusHandler.post { sendStatus("online") }
         }
     }
 
@@ -9695,9 +9701,16 @@ class MainActivity : AppCompatActivity() {
                     p.play()
                     karaoke.playing = true
                 }
-                "next" -> if (p.hasNextMediaItem()) p.seekToNextMediaItem() else p.seekTo(0, 0L)
-                "prev" -> if (p.hasPreviousMediaItem()) p.seekToPreviousMediaItem()
-                          else p.seekTo((p.mediaItemCount - 1).coerceAtLeast(0), 0L)
+                // 单曲循环（REPEAT_MODE_ONE）下 ExoPlayer 的 hasNext/seekToNext 返回的是当前索引，
+                // 切歌会原地重播这一支，而 PAD 已本地跳到下一首——声画就此错位。显式按索引走一格。
+                "next" -> {
+                    val n = p.mediaItemCount
+                    if (n > 0) p.seekTo((p.currentMediaItemIndex + 1) % n, 0L)
+                }
+                "prev" -> {
+                    val n = p.mediaItemCount
+                    if (n > 0) p.seekTo((p.currentMediaItemIndex - 1 + n) % n, 0L)
+                }
                 "volume" -> {
                     if (value.isNaN()) {
                         publishAck(cmdId, false, "CONFLICT")
