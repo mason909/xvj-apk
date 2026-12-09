@@ -185,7 +185,7 @@ test('链路线程接收流的不可变局部快照并拒绝旧代', () => {
 });
 
 test('墙板链路具备半双工写通道：单写线程 + 静默等待 + Os.write + 自听抑制窗', () => {
-  assert.match(wallSource, /@Volatile private var fd = -1/);
+  assert.match(wallSource, /@Volatile private var fd: FileDescriptor\? = null/);
   assert.match(wallSource, /private val writeQueue = LinkedBlockingQueue<ByteArray>\(\)/);
   assert.match(wallSource, /Thread\(\{\s*writeLoop\(gen\)\s*\}, WRITE_THREAD_NAME\)/);
   assert.match(wallSource, /fun send\(frame: ByteArray\): Boolean \{[\s\S]*?writeQueue\.offer\(frame\.copyOf\(\)\)/);

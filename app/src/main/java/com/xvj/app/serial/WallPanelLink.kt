@@ -7,6 +7,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -60,8 +61,8 @@ class WallPanelLink(
     /** 这个 fd 的唯一持有者：close 只发生在 closePort 一处（老写法 input/output 各包同一个 fd，stop 时关两次）。 */
     private var input: FileInputStream? = null
 
-    /** 现役 fd 号（写通道用 Os.write）。closePort 里随 input 一起作废，-1 = 没有可写的口。 */
-    @Volatile private var fd = -1
+    /** 现役 fd（写通道用 Os.write）。closePort 里随 input 一起作废，null = 没有可写的口。 */
+    @Volatile private var fd: FileDescriptor? = null
 
     /** 待发帧队列：主线程只入队，真正写总线在独立线程（1200bps 一帧要 ~50ms，不能卡 UI）。 */
     private val writeQueue = LinkedBlockingQueue<ByteArray>()
@@ -131,7 +132,7 @@ class WallPanelLink(
      * 返回 false 只代表"现在没有可写的口"（串口没开/正在重连），上层写日志用。
      */
     fun send(frame: ByteArray): Boolean {
-        if (frame.isEmpty() || frame.size > MAX_TX_BYTES || fd < 0 || !reading) return false
+        if (frame.isEmpty() || frame.size > MAX_TX_BYTES || fd == null || !reading) return false
         return writeQueue.offer(frame.copyOf())
     }
 
@@ -144,8 +145,7 @@ class WallPanelLink(
                 null
             } ?: continue
             if (!reading || gen != generation) return
-            val outFd = fd
-            if (outFd < 0) continue
+            val outFd = fd ?: continue
             // 半双工总线：收到最后一字节后先让过一个断帧窗再发，别把墙板/中控的帧截断
             val quietNeeded = gapMs + TX_GUARD_MS
             val deadline = SystemClock.elapsedRealtime() + TX_WAIT_MAX_MS
@@ -158,7 +158,7 @@ class WallPanelLink(
                     return
                 }
             }
-            if (!reading || gen != generation || fd < 0) continue
+            if (!reading || gen != generation || fd == null) continue
             val startedAt = SystemClock.elapsedRealtime()
             try {
                 Os.write(outFd, frame, 0, frame.size)
@@ -190,7 +190,7 @@ class WallPanelLink(
     @Synchronized
     private fun closePort() {
         reading = false
-        fd = -1
+        fd = null
         writeQueue.clear()
         val stream = input ?: return
         input = null
