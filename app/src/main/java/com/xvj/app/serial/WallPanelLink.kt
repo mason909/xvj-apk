@@ -8,10 +8,17 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import java.io.FileInputStream
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * 墙板串口链路：用 android.system.Os 直接开 /dev/tty 设备（O_RDWR|O_NOCTTY），
  * 不依赖 libserial_port.so。事件与状态回调统一切到主线程。
+ *
+ * 收：墙板/点歌机/中控合并进来的帧。
+ * 发：PAD 切素材时把该格的「发码」原样写回同一条 485（代墙板给中控换灯光）。
+ * 写线程只在总线安静（收到最后一字节后过一个断帧窗）时动手；发出去之后的本地回显
+ * 与紧贴的回帧都在抑制窗里被读线程丢掉，不能让盒子把自己发的码再当墙板输入解析一遍。
  *
  * 设备节点需可读写（root 板常见做法 chmod 666，或系统签名应用）。
  * 打开失败或读到一半断掉（USB 转串口晚于 App 枚举、开机时权限还没生效、现场拔插）
@@ -53,6 +60,18 @@ class WallPanelLink(
     /** 这个 fd 的唯一持有者：close 只发生在 closePort 一处（老写法 input/output 各包同一个 fd，stop 时关两次）。 */
     private var input: FileInputStream? = null
 
+    /** 现役 fd 号（写通道用 Os.write）。closePort 里随 input 一起作废，-1 = 没有可写的口。 */
+    @Volatile private var fd = -1
+
+    /** 待发帧队列：主线程只入队，真正写总线在独立线程（1200bps 一帧要 ~50ms，不能卡 UI）。 */
+    private val writeQueue = LinkedBlockingQueue<ByteArray>()
+
+    /** 收到最后一字节的时刻：发码前等总线安静，避免和墙板/中控的半双工帧撞车。 */
+    @Volatile private var lastRxMs = 0L
+
+    /** 自己发出去的帧（含本地回显/紧贴的回帧）在这一刻之前一律不喂解析器。 */
+    @Volatile private var selfTxUntilMs = 0L
+
     @Volatile private var wantOpen = false
     @Volatile private var reading = false
 
@@ -93,16 +112,69 @@ class WallPanelLink(
         }
         val stream = FileInputStream(fd)
         input = stream
+        this.fd = fd
         val gen = ++generation
         reading = true
         val parser = WallPanelParser(gapMs)
         Thread({ readLoop(gen, stream, parser) }, THREAD_NAME).start()
+        Thread({ writeLoop(gen) }, WRITE_THREAD_NAME).start()
         Log.i(TAG, "墙板串口已打开: $path")
         if (fails > 0) {
             onNotice("墙板串口已重新打开: $path（此前失败或中断 $fails 次）")
             fails = 0
             retryMs = RETRY_MIN_MS
         }
+    }
+
+    /**
+     * 发一帧（PAD 切素材的代发码）：只入队、立刻返回，写总线在写线程里做。
+     * 返回 false 只代表"现在没有可写的口"（串口没开/正在重连），上层写日志用。
+     */
+    fun send(frame: ByteArray): Boolean {
+        if (frame.isEmpty() || frame.size > MAX_TX_BYTES || fd < 0 || !reading) return false
+        return writeQueue.offer(frame.copyOf())
+    }
+
+    /** 写线程：等总线安静 → Os.write → 记下抑制窗，把本地回显挡在解析之外。 */
+    private fun writeLoop(gen: Int) {
+        while (reading && gen == generation) {
+            val frame = try {
+                writeQueue.poll(200, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                null
+            } ?: continue
+            if (!reading || gen != generation) return
+            val outFd = fd
+            if (outFd < 0) continue
+            // 半双工总线：收到最后一字节后先让过一个断帧窗再发，别把墙板/中控的帧截断
+            val quietNeeded = gapMs + TX_GUARD_MS
+            val deadline = SystemClock.elapsedRealtime() + TX_WAIT_MAX_MS
+            while (SystemClock.elapsedRealtime() - lastRxMs < quietNeeded &&
+                SystemClock.elapsedRealtime() < deadline
+            ) {
+                try {
+                    Thread.sleep(5L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+            if (!reading || gen != generation || fd < 0) continue
+            val startedAt = SystemClock.elapsedRealtime()
+            try {
+                Os.write(outFd, frame, 0, frame.size)
+                selfTxUntilMs = startedAt + txMsOf(frame.size) + quietNeeded
+                Log.i(TAG, "墙板串口已发 ${frame.size} 字节")
+            } catch (e: ErrnoException) {
+                main.post { onError("墙板串口发送失败: ${e.message}") }
+            }
+        }
+    }
+
+    /** 一帧占用总线的时间：起始位 + 数据位 + 校验位 + 停止位，按当前速率折算。 */
+    private fun txMsOf(bytes: Int): Long {
+        val rate = (baud ?: DEFAULT_TX_BAUD).coerceAtLeast(300)
+        val bitsPerByte = 1 + safeDataBits + (if (safeParity == PARITY_NONE) 0 else 1) + safeStopBits
+        return (bytes.toLong() * bitsPerByte * 1000L + rate - 1) / rate
     }
 
     /** 排一次退避重试（翻倍封顶）并把原因报出去，让上层写进日志文件。 */
@@ -118,6 +190,8 @@ class WallPanelLink(
     @Synchronized
     private fun closePort() {
         reading = false
+        fd = -1
+        writeQueue.clear()
         val stream = input ?: return
         input = null
         generation++   // 让还在收尾的老读线程不再认领善后
@@ -221,6 +295,9 @@ class WallPanelLink(
                 if (got <= 0) break
                 // 一次 read 拿到的这批字节同属一个到达窗口，时间戳就取这一次；逐字节造时间是假精度
                 val nowMs = SystemClock.elapsedRealtime()
+                lastRxMs = nowMs
+                // 抑制窗内的字节是自己刚发出去的回显（或紧贴其后的回帧）：既不喂解析器，也不触发转发的连锁
+                if (nowMs < selfTxUntilMs) continue
                 for (i in 0 until got) {
                     parser.feed(chunk[i].toInt() and 0xFF, nowMs)?.let { event ->
                         main.post { onEvent(event) }
@@ -269,5 +346,18 @@ class WallPanelLink(
         private const val RETRY_MIN_MS = 5000L
         private const val RETRY_MAX_MS = 30000L
         private const val THREAD_NAME = "wallpanel-serial"
+        private const val WRITE_THREAD_NAME = "wallpanel-tx"
+
+        /** 发码前在断帧窗之外再多等的余量，给对面的帧尾松一口气 */
+        private const val TX_GUARD_MS = 30L
+
+        /** 总线一直有动静时最多等这么久就照发（PAD 操作不能被上游的连续帧饿死） */
+        private const val TX_WAIT_MAX_MS = 1500L
+
+        /** 没下发波特率时的折算基准：现场默认 1200（小麦那批板子也是 1200） */
+        private const val DEFAULT_TX_BAUD = 1200
+
+        /** 单帧长度上限，与 WallPanelParser.MAX_FRAME 对齐 */
+        private const val MAX_TX_BYTES = WallPanelParser.MAX_FRAME
     }
 }

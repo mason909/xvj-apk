@@ -112,7 +112,9 @@ test('控制枚举齐全：pause/resume/next/prev/volume/seek/loop 全在，stop
   assert.match(controlSong, /if \(op == "stop"\) \{[\s\S]*stopKaraoke\(\)/);
   assert.match(controlSong, /\(value \/ 100\.0\)\.toFloat\(\)\.coerceIn\(0f, 1f\)/);
   assert.match(controlSong, /\(value \* 1000\.0\)\.toLong\(\)\.coerceIn\(0L, if \(d > 0\) d - 1L else Long\.MAX_VALUE\)/);
-  assert.match(controlSong, /p\.hasNextMediaItem\(\)[\s\S]*p\.hasPreviousMediaItem\(\)/);
+  // 单曲循环下 ExoPlayer 的 hasNext/seekToNext 会原地重播当前支；next/prev 改为按索引步进（2026-12-08）
+  assert.match(controlSong, /"next" -> \{[\s\S]*?\(p\.currentMediaItemIndex \+ 1\) % n[\s\S]*?"prev" -> \{[\s\S]*?\(p\.currentMediaItemIndex - 1 \+ n\) % n/);
+  assert.doesNotMatch(controlSong, /hasNextMediaItem|seekToNextMediaItem/, '切歌按索引走，不靠 hasNext/seekToNext');
 });
 
 test('单曲循环：loop 只认 0/1，1=这支反复播、0=整夹连播；起播也照这个偏好落 repeatMode', () => {
@@ -130,11 +132,11 @@ test('没在播点歌时控制回 OFFLINE；token 作废连点竞态', () => {
   assert.match(controlSong, /val token = karaoke\.token[\s\S]*karaokeHandler\.post \{[\s\S]*if \(token != karaoke\.token\)/);
 });
 
-test('stop 幂等：墙板先收掉点歌时，PAD 的结束派对仍回成功', () => {
+test('stop 幂等：墙板先收掉点歌时，PAD 的结束派对仍回成功（并收点播素材）', () => {
   const stopIdx = controlSong.indexOf('if (op == "stop")');
   const activeIdx = controlSong.indexOf('if (!karaoke.active)');
   assert.ok(stopIdx >= 0 && stopIdx < activeIdx, 'stop 分支必须在 active 闸门之前');
-  assert.match(controlSong, /if \(op == "stop"\) \{\s+if \(karaoke\.active\) \{\s+stopKaraoke\(\)[\s\S]*?\} else \{\s+logToFile\("点歌控制：当前没有在播的点歌，stop 按已收处理"[\s\S]*?publishAck\(cmdId, true\)/);
+  assert.match(controlSong, /if \(op == "stop"\) \{[\s\S]*?if \(songOn\) \{[\s\S]*?stopKaraoke\(\)[\s\S]*?\} else \{[\s\S]*?stop 按已收处理[\s\S]*?restoreOnDemandMaterials\(\)[\s\S]*?publishAck\(cmdId, true\)/);
 });
 
 test('收播收干净：快照清零（含 videoOn）、摘层、播放器 release 转 xvj-audio 线程；单曲循环/音量偏好保留', () => {

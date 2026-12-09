@@ -26,6 +26,16 @@ object WallPanelHex {
         hex.length in 2..(WallPanelParser.MAX_FRAME * 2) && hex.length % 2 == 0 &&
             hex.all { it in '0'..'9' || it in 'A'..'F' }
 
+    /** 指纹 → 原始字节（发码时把学习来的 hex 原样写回总线）；形状不对返回 null。 */
+    fun parse(hex: String): ByteArray? {
+        if (!isValid(hex)) return null
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = ((Character.digit(hex[i * 2], 16) shl 4) or Character.digit(hex[i * 2 + 1], 16)).toByte()
+        }
+        return out
+    }
+
     /** 文件夹格名 = 两位数字 01~30（与素材目录的格子键同一把尺） */
     fun isFolderCell(fid: String): Boolean = fid.length == 2 && fid.all { it.isDigit() } && fid in "01".."30"
 
@@ -110,26 +120,34 @@ sealed class PanelSource {
 }
 
 /**
- * 学习绑定表：房间 config.wallpanel_bindings 的 [{ frame, folder }] → hex→动作。
+ * 学习绑定表：房间 config.wallpanel_bindings 的 [{ frame, folder, source }] →
+ *   触发用的 hex→动作（player/panel/custom 三列，存量没有 source 的也按触发算）
+ *   发码用的 folder→hex（source='emit'，PAD 切到该格时代墙板朝 485 发这条码）。
  * 一格一码、不分幕：同一颗按键在 A/B 两幕里切到同一格（现场就一块墙板，同一个键没理由两幕播不同目录）。
+ * 发码列不参与触发匹配：它只往外发，收到同字节（本地回显）由 WallPanelLink 的发送抑制窗挡掉。
  * 脏规则（帧形状不对 / 格子号越界）当场丢掉：本机不赌云端，但也不因为一条脏规则罢工。
  */
 class WallPanelBindings private constructor(
     private val byFrame: Map<String, PanelAction>,
+    private val emitByFolder: Map<String, String>,
 ) {
     fun actionFor(hex: String): PanelAction? = byFrame[hex]
 
-    fun isEmpty(): Boolean = byFrame.isEmpty()
+    /** PAD 切到这一格时要发出去的帧指纹；没录发码 = null（静默不发） */
+    fun emitFor(folder: String): String? = emitByFolder[folder]
+
+    fun isEmpty(): Boolean = byFrame.isEmpty() && emitByFolder.isEmpty()
 
     /** 绑出去的帧总数（日志与"这台机配了几条"用） */
-    fun size(): Int = byFrame.size
+    fun size(): Int = byFrame.size + emitByFolder.size
 
     companion object {
-        val EMPTY = WallPanelBindings(emptyMap())
+        val EMPTY = WallPanelBindings(emptyMap(), emptyMap())
 
         fun parse(root: JSONArray?): WallPanelBindings {
             if (root == null) return EMPTY
             val table = HashMap<String, PanelAction>()
+            val emits = HashMap<String, String>()
             for (i in 0 until root.length()) {
                 val r = root.optJSONObject(i) ?: continue
                 val hex = r.optString("frame").trim().uppercase()
@@ -137,9 +155,16 @@ class WallPanelBindings private constructor(
                 // 云端落库用裸格名 "01"；带幕前缀的旧写法也认
                 val fid = r.optString("folder").trim().replace(Regex("^[AB](?=\\d{2}$)"), "")
                 if (!WallPanelHex.isFolderCell(fid)) continue
-                table[hex] = PanelAction.Folder(fid)
+                if (r.optString("source").trim() == SOURCE_EMIT) {
+                    emits[fid] = hex
+                } else {
+                    table[hex] = PanelAction.Folder(fid)
+                }
             }
-            return WallPanelBindings(table)
+            return WallPanelBindings(table, emits)
         }
+
+        /** 与服务端 WALLPANEL_BINDING_SOURCES 的 'emit' 同一把尺 */
+        private const val SOURCE_EMIT = "emit"
     }
 }

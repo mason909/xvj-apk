@@ -1856,6 +1856,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * PAD 切素材时代墙板发码：把该格的「发码」指纹原样写回 485，给中控换灯光场景。
+     * 只挂在 PAD 主动切格的入口上（素材点播 / 试播）；墙板帧本身不原样转发，
+     * 避免中控在同一条线上听见自己链路的码而重复触发。folderKey 形如 "A01"/"B02"，
+     * 发码表按裸格名 "01" 存（与学习表同一个格子尺）。
+     */
+    private fun emitWallPanelCode(folderKey: String, origin: String) {
+        val fid = folderKey.trim().replace(Regex("^[AB](?=\\d{2}$)"), "")
+        if (!WallPanelHex.isFolderCell(fid)) return
+        val hex = wallPanelBindings.emitFor(fid) ?: return
+        val bytes = WallPanelHex.parse(hex) ?: return
+        val link = wallPanelLink
+        if (link == null) {
+            logToFile("发码 $origin → 格 $fid 未发出：墙板串口总闸关着", "WARN", "WALLPANEL", "EMIT")
+            return
+        }
+        if (link.send(bytes)) {
+            logToFile("发码 $origin → 格 $fid：$hex（${bytes.size} 字节）", "INFO", "WALLPANEL", "EMIT")
+        } else {
+            logToFile("发码 $origin → 格 $fid 未发出：墙板串口未开", "WARN", "WALLPANEL", "EMIT")
+        }
+    }
+
+    /**
      * dmx_enabled 的唯一写入口：落 prefs + 收放副板串口链路（口径对齐 applyWallPanelEnabled）。
      * 三个来源同为服务端 roomDmxFields 一份口径：auth_result / sync_room_materials 载荷、set_dmx，
      * 以及 loadConfig 的 prefs 恢复。串口节点/速率变了必须重开（旧 fd 还锁着上一套参数），
@@ -8059,6 +8082,7 @@ class MainActivity : AppCompatActivity() {
         // 换一格试播 = 上一格先正常收尾（回到它自己的正片），不是留着试播画面不管
         previews.keys.filter { it != folderId }.forEach { endPreview(it, "让位给新试播") }
         armPreview(folderId, winId, file, filename, maxMs)
+        emitWallPanelCode(folderId, "试播")
         // 共享解码的组里只有基准那一路在 previews 记账，但它一带 N 扇窗：日志与状态文字报真实扇数
         val panels = winShareGroup[winId]?.members?.size ?: 1
         logToFile("试播接管: $folderId/$filename → $panels 扇窗同步", "INFO", "PLAYBACK", "PREVIEW")
@@ -8982,6 +9006,7 @@ class MainActivity : AppCompatActivity() {
             // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
             // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
+            emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
             sendStatus("online")
             return
@@ -9007,6 +9032,7 @@ class MainActivity : AppCompatActivity() {
             logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
         }
         applyHdmiVisibility(appliedScenes, listOf(folderKey))
+        emitWallPanelCode(folderKey, "素材点播")
         publishAck(cmdId, true)
         sendStatus("online")
     }

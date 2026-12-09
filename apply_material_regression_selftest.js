@@ -89,11 +89,33 @@ test('换片只在拿到播放器后进行，日志带实际窗口与屏', () =>
   assert.match(playIn, /窗口 \$winId（\$screen）/);
 });
 
-test('all 与旧口径落地后都先同步该夹点歌窗配置再回成功回执', () => {
-  const gap = '(?:\\s|\\/\\/[^\\n]*)*';
-  assert.match(method, new RegExp(`picks\\.forEach \\{ playMaterialIn\\(it, file, folderKey, filename\\) \\}${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}publishAck\\(cmdId, true\\)`));
-  assert.match(method, new RegExp(`playMaterialIn\\(winId, file, folderKey, filename\\)${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}publishAck\\(cmdId, true\\)`));
+test('all 与旧口径落地后都先同步该夹点歌窗配置、代发灯光码再回成功回执', () => {
+  const gap = '[\\s\\S]*?';
+  assert.match(method, new RegExp(`picks\\.forEach \\{ playMaterialIn\\(it, file, folderKey, filename\\) \\}${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}emitWallPanelCode\\(folderKey, "素材点播"\\)${gap}publishAck\\(cmdId, true\\)`));
+  assert.match(method, new RegExp(`playMaterialIn\\(winId, file, folderKey, filename\\)${gap}applyHdmiVisibility\\(appliedScenes, listOf\\(folderKey\\)\\)${gap}emitWallPanelCode\\(folderKey, "素材点播"\\)${gap}publishAck\\(cmdId, true\\)`));
   assert.doesNotMatch(method, /val fallback = roots\.firstNotNullOfOrNull/);
+});
+
+test('发码只挂在 PAD 主动切格的两处入口（素材点播 + 试播），墙板帧不转发', () => {
+  const calls = source.match(/emitWallPanelCode\([^)]*"[^"]*"\)/g) || [];
+  assert.deepEqual(calls.slice().sort(), ['emitWallPanelCode(folderId, "试播")', 'emitWallPanelCode(folderKey, "素材点播")',
+    'emitWallPanelCode(folderKey, "素材点播")'].sort());
+  const preview = methodBody('startGroupPreview');
+  assert.ok(preview.indexOf('armPreview(folderId, winId, file, filename, maxMs)') < preview.indexOf('emitWallPanelCode(folderId, "试播")'),
+    '试播起播成功后才代发（armPreview 之前不动总线）');
+  const handle = methodBody('handleWallPanelEvent');
+  assert.doesNotMatch(handle, /emitWallPanelCode/, '收到墙板帧不原样回发（避免中控听见自己链路的码）');
+});
+
+test('发码：没录发码的格静默跳过；录了才查链路，没口/总闸关都留 WARN', () => {
+  const emit = methodBody('emitWallPanelCode');
+  assert.ok(emit.indexOf('val hex = wallPanelBindings.emitFor(fid) ?: return') < emit.indexOf('val link = wallPanelLink'),
+    '没录发码的格不该打链路日志');
+  assert.match(emit, /if \(link == null\) \{\s+logToFile\("发码 \$origin → 格 \$fid 未发出：墙板串口总闸关着"/);
+  assert.match(emit, /if \(!WallPanelHex\.isFolderCell\(fid\)\) return/);
+  assert.match(emit, /val bytes = WallPanelHex\.parse\(hex\) \?: return/);
+  assert.match(emit, /if \(link\.send\(bytes\)\)/);
+  assert.match(emit, /未发出：墙板串口未开/);
 });
 
 test('点播把落点账落到素材那一格，共享组成员跟着基准', () => {

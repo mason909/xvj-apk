@@ -184,4 +184,28 @@ test('链路线程接收流的不可变局部快照并拒绝旧代', () => {
   }
 });
 
+test('墙板链路具备半双工写通道：单写线程 + 静默等待 + Os.write + 自听抑制窗', () => {
+  assert.match(wallSource, /@Volatile private var fd = -1/);
+  assert.match(wallSource, /private val writeQueue = LinkedBlockingQueue<ByteArray>\(\)/);
+  assert.match(wallSource, /Thread\(\{\s*writeLoop\(gen\)\s*\}, WRITE_THREAD_NAME\)/);
+  assert.match(wallSource, /fun send\(frame: ByteArray\): Boolean \{[\s\S]*?writeQueue\.offer\(frame\.copyOf\(\)\)/);
+  assert.match(wallSource, /Os\.write\(outFd, frame, 0, frame\.size\)/);
+  assert.match(wallSource, /val quietNeeded = gapMs \+ TX_GUARD_MS/);
+  assert.match(wallSource, /SystemClock\.elapsedRealtime\(\) - lastRxMs < quietNeeded/);
+  assert.match(wallSource, /selfTxUntilMs = startedAt \+ txMsOf\(frame\.size\) \+ quietNeeded/);
+  // 自发的码（含本地回显/紧贴回帧）不能再喂解析器
+  assert.match(wallSource, /lastRxMs = nowMs[\s\S]*?if \(nowMs < selfTxUntilMs\) continue/);
+  assert.match(wallSource, /private fun txMsOf\(bytes: Int\): Long/);
+});
+
+test('发码表/指纹：帧形状下限 1 字节，emit 只进格→码表', () => {
+  const framesSource = fs.readFileSync(path.join(serialDir, 'WallPanelFrames.kt'), 'utf8');
+  assert.match(framesSource, /hex\.length in 2\.\.\(WallPanelParser\.MAX_FRAME \* 2\)/);
+  assert.match(framesSource, /fun parse\(hex: String\): ByteArray\?/);
+  assert.match(framesSource, /\(Character\.digit\(hex\[i \* 2\], 16\) shl 4\) or Character\.digit\(hex\[i \* 2 \+ 1\], 16\)/);
+  assert.match(framesSource, /private val byFrame: Map<String, PanelAction>,\s+private val emitByFolder: Map<String, String>/);
+  assert.match(framesSource, /fun emitFor\(folder: String\): String\? = emitByFolder\[folder\]/);
+  assert.match(framesSource, /if \(r\.optString\("source"\)\.trim\(\) == SOURCE_EMIT\) \{\s+emits\[fid\] = hex\s+\} else \{\s+table\[hex\] = PanelAction\.Folder\(fid\)/);
+});
+
 console.log(`serial regression selftest: ${checks} checks passed`);

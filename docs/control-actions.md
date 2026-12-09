@@ -48,7 +48,7 @@ source_of_truth: xvj-apk/app/src/main/java/com/xvj/app/FxController.kt
 
 | action | 参数 | 落点 | 备注 |
 | --- | --- | --- | --- |
-| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` all/main/second | `all`（PAD 0.1.29 起默认）：主副两块根上找同目录的在播窗口（共享组取基准）各换一次，没给共享组的成员随基准一起变；`main/second` 只给旧版 PAD 用 | 只换 playlist，不开第二路解码；同目录没有素材窗时退回该屏通用素材窗；各屏都没可播窗才回 `CONFLICT`；落点账（`videoSurfaces.folderKey`）改记到点播那一格，之后切格/重建/墙板照常恢复成本格轮播；**派对点歌正在放 MV 时点素材：点歌画面与声音一起收（2026-12-07 老板口径；素材落屏后画面就是素材，点歌不再留声）** |
+| `apply_material` | `scene` A/B、`folder` 1..99、`material` 文件名、`window` all/main/second | `all`（PAD 0.1.29 起默认）：主副两块根上找同目录的在播窗口（共享组取基准）各换一次，没给共享组的成员随基准一起变；`main/second` 只给旧版 PAD 用 | 只换 playlist，不开第二路解码；同目录没有素材窗时退回该屏通用素材窗；各屏都没可播窗才回 `CONFLICT`；落点账（`videoSurfaces.folderKey`）改记到点播那一格，之后切格/重建/墙板照常恢复成本格轮播；**派对点歌正在放 MV 时点素材：点歌画面与声音一起收（2026-12-07 老板口径；素材落屏后画面就是素材，点歌不再留声）**；**落屏成功后代发该格「发码」（`wallpanel_bindings` 里 `source=emit` 那条）到 485，给中控换灯光（2026-12-09；与墙板同一根线，PAD 借此替换墙板）** |
 | `gift_play` | `scene` A/B、`folder` 1..99、`material` 文件名 | 主/副两块根各一路 luma-key 解码，按该屏可见的 A/B/HDMI 素材窗逐窗同几何、crop 与变换合成 | 隐藏或禁用窗不出礼物；播完或 12s 自动收层；墙板全关中回 `BUSY` |
 | `fx` | `kind` ∈ BLACKOUT/STROBE/ROTATE/ZOOM/LOOP/SPEED/COLOR/BOUNCE/STROBE_COLOR、`value` 浮点 | `FxController.apply(..., REMOTE)` | 与 DMX 同一状态机；DMX 正持有该特效时回 `BUSY`；COLOR、BOUNCE、STROBE_COLOR 只走远端 |
 | `fx_clear` | — | `FxController.clearRemote()` | 只释放远端特效；DMX 已落地且仍持有的通道保留 |
