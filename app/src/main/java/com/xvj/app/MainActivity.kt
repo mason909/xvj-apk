@@ -9338,7 +9338,10 @@ class MainActivity : AppCompatActivity() {
             // 2026-12-10 老板口径：素材板块只收 DJ 盖在点歌窗上的那层画面（A30 点播留下的叠层），
             // MTV 画面与声音都不收——歌照播，点歌窗露回 MTV。DJ 板块与墙板切格仍是整段收点歌。
             stopHdmiMaterialLayers("素材板块切素材")
-            applyHdmiVisibility(appliedScenes, listOfNotNull(folderKey, secondKey?.takeIf { landedSecond }))
+            // 有歌在播时不动点歌窗显隐：这一格的点歌屏设置（比如模式 0）不能把正在放的 MTV 关掉
+            if (!karaoke.active) {
+                applyHdmiVisibility(appliedScenes, listOfNotNull(folderKey, secondKey?.takeIf { landedSecond }))
+            }
             emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
             sendStatus("online")

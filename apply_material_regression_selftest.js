@@ -68,6 +68,8 @@ test('素材板块只收 DJ 点歌窗叠层，不收 MTV 与声音；DJ 板块�
   const tearAt = method.indexOf('stopHdmiMaterialLayers("素材板块切素材")');
   assert.ok(secAt > 0 && tearAt > secAt, '收叠层要落在素材板块分支里');
   assert.doesNotMatch(method.slice(secAt, tearAt), /stopKaraoke\(\)/, '素材板块分支不收歌（MTV 与声音保留）');
+  assert.match(method, /stopHdmiMaterialLayers\("素材板块切素材"\)[\s\S]{0,300}?if \(!karaoke\.active\) \{[\s\S]{0,150}?applyHdmiVisibility\(appliedScenes, listOfNotNull/,
+    '有歌在播时不动点歌窗显隐，别把 MTV 关掉');
   const dj = method.slice(method.indexOf('if (folderKey == "A30")'), secAt);
   assert.match(dj, /if \(karaoke\.active\) \{[\s\S]*?stopKaraoke\(\)/, 'DJ 板块仍整段收点歌');
   assert.match(methodBody('applyPanelSource'), /if \(karaoke\.active\) \{[\s\S]*?stopKaraoke\(\)/, '墙板/DMX 切格仍全收');
