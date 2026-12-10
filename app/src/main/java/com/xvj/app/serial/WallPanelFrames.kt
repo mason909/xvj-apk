@@ -36,8 +36,8 @@ object WallPanelHex {
         return out
     }
 
-    /** 文件夹格名 = 两位数字 01~30（与素材目录的格子键同一把尺） */
-    fun isFolderCell(fid: String): Boolean = fid.length == 2 && fid.all { it.isDigit() } && fid in "01".."30"
+    /** 文件夹格名 = 两位数字 01~35（与素材目录的格子键同一把尺；31~35 = 派对曲库五夹） */
+    fun isFolderCell(fid: String): Boolean = fid.length == 2 && fid.all { it.isDigit() } && fid in "01".."35"
 
     private val HEX_DIGITS = "0123456789ABCDEF"
 }
@@ -115,7 +115,7 @@ sealed class PanelSource {
     /** 命中学习绑定表的帧指纹 */
     data class Frame(val hex: String) : PanelSource()
 
-    /** DMX512 通道 1 的值即格子号：folder = 值对应的格子（"01".."30"，不带幕前缀） */
+    /** DMX512 通道 1 的值即格子号：folder = 值对应的格子（"01".."35"，不带幕前缀） */
     data class Dmx(val folder: String) : PanelSource()
 }
 

@@ -805,8 +805,8 @@ class MainActivity : AppCompatActivity() {
         private const val WALLPANEL_REPEAT_DEBOUNCE_MS = 300L
         /** DMX512 调格通道：写死第 1 路（下标 0），值 N 就调文件夹 NN；其余 19 路只存不认 */
         private const val DMX_FOLDER_CHANNEL = 0
-        /** 通道值 1:1 对应文件夹 01~30，值域外的 31~255 没有格子可落 */
-        private const val DMX_FOLDER_MAX = 30
+        /** 通道值 1:1 对应文件夹 01~35，值域外的 36~255 没有格子可落 */
+        private const val DMX_FOLDER_MAX = 35
         /** LOGO 文件地址白名单（与服务端 LOGO_URL_RE 同源）：只认本机上传目录里的内容寻址文件名，挡住外链与路径穿越 */
         private val LOGO_PATH_RE = Regex("^/uploads/logos/[A-Za-z0-9_-]{1,64}/logo-[a-f0-9]{6,32}\\.(?:mp4|webm|mov|avi|mkv)$")
         /** LOGO 落盘文件名（url 的最后一段）：同一条白名单的收紧版，落到 filesDir/logo/ 用 */
@@ -997,7 +997,7 @@ class MainActivity : AppCompatActivity() {
         logToFile("=== XVJ App Starting ===")
         logToFile("Video folder: $videoFolderPath")
 
-        // 预建素材目录（根 + scenea + sceneb 各 01..30，详见 createMaterialFolders）
+        // 预建素材目录（根 + scenea + sceneb 各 01..35，详见 createMaterialFolders）
         createMaterialFolders()
 
         // 读取真实版本号（与 build.gradle versionCode 一致；旧实现硬编码 161 导致 OTA 误判循环下载）
@@ -2920,7 +2920,7 @@ class MainActivity : AppCompatActivity() {
     /**
      * 当前触发源对应哪一格（跟随窗口在 resolveWindowFolder 里问这一句）：
      *   学习帧 → 绑定表；没学过这一帧（或没按过）就返回 null，窗口退回自己的固定逻辑，不劫持。
-     *   DMX   → 通道 1 的值就是格子号（"01".."30"），无表可查。
+     *   DMX   → 通道 1 的值就是格子号（"01".."35"），无表可查。
      * 一格一码、不分幕：A/B 两幕问出来是同一格。返回不带幕前缀的格子编号。
      */
     private fun panelFolderFor(): String? = when (val s = panelSource) {
