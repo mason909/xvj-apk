@@ -179,11 +179,26 @@ test('切面板时这一格正在点播 → 回到本格轮播，不去 seek 单
 test('整格轮播一装回就清掉点播账（含跟随窗）', () => {
   assert.match(playFolder, /videoSurfaces\[winId\]\?\.folderKey = folderId\s+onDemandFolders\.remove\(winId\)/);
   assert.match(playFolder, /it\.folderKey = folderId\s+onDemandFolders\.remove\(mid\)/);
-  assert.match(playFolder, /onDemandFolders\.remove\(winId\)\s+return/);
+  assert.match(playFolder, /onDemandFolders\.remove\(winId\)\s+onDemandFiles\.remove\(winId\)\s+return/);
+});
+
+test('多扇素材窗同播一只片：按播放头对账，偏差超容忍拖回基准窗', () => {
+  assert.match(playIn, /onDemandFiles\[winId\] = file\.absolutePath/);
+  assert.match(playIn, /onDemandFiles\[mid\] = file\.absolutePath/);
+  assert.match(playIn, /ensureMaterialWindowSyncTick\(\)/);
+  assert.match(source, /private const val MATERIAL_WINDOW_DRIFT_MS = 200L/);
+  const tick = methodBody('ensureMaterialWindowSyncTick');
+  assert.match(tick, /groups\.getOrPut\(path\)/);
+  assert.match(tick, /playbackState == Player\.STATE_READY/);
+  assert.match(tick, /val drift = player\.currentPosition - refPos/);
+  assert.match(tick, /player\.seekTo\(refPos\)/);
+  assert.match(tick, /素材窗同步：窗口 \$winId 偏差/);
+  assert.match(tick, /postDelayed\(this, 1000L\)/);
+  assert.match(tick, /onDemandFiles\.isEmpty\(\)/);
 });
 
 test('窗口全拆的两处一起清点播账', () => {
-  const clears = source.match(/windowPlayers\.clear\(\)\s+videoSurfaces\.clear\(\)\s+onDemandFolders\.clear\(\)/g) || [];
+  const clears = source.match(/windowPlayers\.clear\(\)\s+videoSurfaces\.clear\(\)\s+onDemandFolders\.clear\(\)\s+onDemandFiles\.clear\(\)/g) || [];
   assert.equal(clears.length, 2, 'applySceneConfigs 与 releaseAllWindows 各一处');
 });
 

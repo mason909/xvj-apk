@@ -746,6 +746,12 @@ class MainActivity : AppCompatActivity() {
      */
     private val onDemandFolders = mutableMapOf<String, String>()
     /**
+     * winId -> 点播素材绝对路径。DJ 板块（A30）一轮切全屏时多扇窗同播一只片，
+     * 各窗播放器起播时机和解码速度不同，会落地成彼此可见的延迟；靠播放头对账把它们拖回同一位置。
+     */
+    private val onDemandFiles = mutableMapOf<String, String>()
+    private var materialWindowSyncTick: Runnable? = null
+    /**
      * folderKey -> 同格共享解码单元（任务 #175）：以前这一格挂几扇窗就起几路解码，
      * 交接延迟与凝滞按窗数线性放大（6 扇实测散差 3.5s），而解出来的画面是一模一样的。
      * 现在 ≥2 扇同格只起一路播放器，画面由一块 GL 画布按每扇窗自己的几何画 N 遍。
@@ -779,6 +785,8 @@ class MainActivity : AppCompatActivity() {
         private const val KARAOKE_MIRROR_DRIFT_MS = 700L
         /** 点歌窗素材叠层与素材窗的漂移容忍：1s 一跳的对账超过这个差值就把叠层拖回素材窗播放头 */
         private const val HDMI_MATERIAL_DRIFT_MS = 500L
+        /** 多扇素材窗同播一只片时的漂移容忍：1s 对账超过这个差值就把落后的窗拖回基准窗播放头 */
+        private const val MATERIAL_WINDOW_DRIFT_MS = 200L
         /** 派对不冷场：队列见底就从头重放；同一窗口内连续见底超过上限才认账收播（坏清单防空转） */
         private const val KARAOKE_REVIVE_WINDOW_MS = 60_000L
         private const val KARAOKE_REVIVE_MAX = 3
@@ -6357,6 +6365,7 @@ class MainActivity : AppCompatActivity() {
         windowPlayers.clear()
         videoSurfaces.clear()
         onDemandFolders.clear()
+        onDemandFiles.clear()
         // 共享解码单元紧跟播放器之后拆：那块 Surface 底下就是解码器正在写的纹理，先放播放器再收画布
         destroyShareGroups()
 
@@ -7926,6 +7935,7 @@ class MainActivity : AppCompatActivity() {
                 it.folderKey = grp.folderKey
             }
             onDemandFolders.remove(winId)
+            onDemandFiles.remove(winId)
             return
         }
         // 墙板整组换格（applyPanelSource 直接调这里，不经过原地闸门）：组是按格子键索引的，
@@ -7973,6 +7983,7 @@ class MainActivity : AppCompatActivity() {
         videoSurfaces[winId]?.settings = ps
         videoSurfaces[winId]?.folderKey = folderId
         onDemandFolders.remove(winId)
+        onDemandFiles.remove(winId)
         val listed = videos.map { MediaItem.fromUri(Uri.fromFile(it)) }
         // 不用 ExoPlayer 自带的 shuffleModeEnabled，自己洗一次并按格缓存（folderPlaylists）：
         // 洗牌结果属于"这一格"而不属于"这一路播放器"，窗口重建、切幕再切回来拿到的都是同一份次序。
@@ -7987,6 +7998,7 @@ class MainActivity : AppCompatActivity() {
                 it.settings = ps
                 it.folderKey = folderId
                 onDemandFolders.remove(mid)
+                onDemandFiles.remove(mid)
             }
         }
         // 这一路已经在播同一格（清单逐个对得上）→ 从当前位置接着走，不回第 1 只重头播；
@@ -8465,6 +8477,7 @@ class MainActivity : AppCompatActivity() {
         windowPlayers.clear()
         videoSurfaces.clear()
         onDemandFolders.clear()
+        onDemandFiles.clear()
         // 共享解码单元紧跟播放器之后拆（那块 Surface 是解码器的输出端，先放播放器才谈得上收画布）
         destroyShareGroups()
         // 按实际父容器摘：副屏窗口挂在 Presentation 的根上，写死 flSurface 会漏摘
@@ -9343,14 +9356,58 @@ class MainActivity : AppCompatActivity() {
         // 落点账跟着实际画面走：这一窗此刻属于点播那一格，墙板才知道按下来该回哪一格
         videoSurfaces[winId]?.folderKey = folderKey
         onDemandFolders[winId] = folderKey
+        onDemandFiles[winId] = file.absolutePath
         winShareGroup[winId]?.let { grp ->
             for (mid in grp.members) if (mid != winId) {
                 videoSurfaces[mid]?.folderKey = folderKey
                 onDemandFolders[mid] = folderKey
+                onDemandFiles[mid] = file.absolutePath
             }
         }
         logToFile("素材点播：$folderKey/$filename → 窗口 $winId（$screen）",
             "INFO", "PLAYBACK", "MATERIAL")
+        ensureMaterialWindowSyncTick()
+    }
+
+    /**
+     * 多扇窗同播一只点播素材时的播放头对账：起播时机/解码速度不同会让画面彼此错位，
+     * 每秒拿基准窗（有播放器且在播的最小 winId）的播放头比一次，偏差超过容忍就拖回来。
+     * 点播账清空（回轮播/换片/结束派对/整屏重建）后自行停表。
+     */
+    private fun ensureMaterialWindowSyncTick() {
+        if (materialWindowSyncTick != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                if (onDemandFiles.isEmpty()) {
+                    materialWindowSyncTick = null
+                    return
+                }
+                val groups = mutableMapOf<String, MutableList<String>>()
+                for ((winId, path) in onDemandFiles) {
+                    if (windowPlayers.containsKey(winId)) groups.getOrPut(path) { mutableListOf() }.add(winId)
+                }
+                for ((_, ids) in groups) {
+                    if (ids.size < 2) continue
+                    val ready = ids.sorted().mapNotNull { id ->
+                        windowPlayers[id]?.takeIf { it.playbackState == Player.STATE_READY }?.let { id to it }
+                    }
+                    val ref = ready.firstOrNull { it.second.isPlaying } ?: continue
+                    val refPos = ref.second.currentPosition
+                    for ((winId, player) in ready) {
+                        if (winId == ref.first || !player.isPlaying) continue
+                        val drift = player.currentPosition - refPos
+                        if (kotlin.math.abs(drift) > MATERIAL_WINDOW_DRIFT_MS) {
+                            player.seekTo(refPos)
+                            logToFile("素材窗同步：窗口 $winId 偏差 ${drift}ms → 拖回 ${ref.first} 的 $refPos ms",
+                                "INFO", "PLAYBACK", "MATERIAL")
+                        }
+                    }
+                }
+                mqttHandler.postDelayed(this, 1000L)
+            }
+        }
+        materialWindowSyncTick = tick
+        mqttHandler.postDelayed(tick, 1000L)
     }
 
     // ---------------- 点歌窗（HDMI）素材叠层 ----------------
@@ -9493,6 +9550,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 // HDMI / 配置里认不出的窗：没有"本格轮播"可回，只把点播账销掉
                 onDemandFolders.remove(winId)
+                onDemandFiles.remove(winId)
             }
         }
         if (restored > 0) {
