@@ -143,6 +143,20 @@ test('纯未知帧仍由空闲断帧完整保留', () => {
   assert.equal(parser.onIdle(12), null);
 });
 
+test('帧首 0x00 当线路噪声剪掉：长零段不再学成 64 字节长码', () => {
+  const parser = new createParser(3);
+  assert.deepEqual(feedAll(parser, Array(62).fill(0x00)), []);
+  assert.equal(parser.busy(), false);
+  assert.deepEqual(feedAll(parser, [0x0d, 0xf0]), []);
+  assert.deepEqual(bytes(parser.onIdle(200)), [0x0d, 0xf0]);
+});
+
+test('帧内与帧尾的 0x00 照常保留，只剪帧首噪声', () => {
+  const parser = new createParser(3);
+  assert.deepEqual(feedAll(parser, [0x11, 0x00, 0x22, 0x00]), []);
+  assert.deepEqual(bytes(parser.onIdle(200)), [0x11, 0x00, 0x22, 0x00]);
+});
+
 test('64 字节边界保留第 65 字节，不提前吞帧', () => {
   const parser = new createParser(1000);
   const data = Array.from({ length: 64 }, (_, i) => 0x11 + (i % 3));

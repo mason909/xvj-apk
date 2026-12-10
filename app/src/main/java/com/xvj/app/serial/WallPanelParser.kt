@@ -51,6 +51,13 @@ class WallPanelParser(private val gapMs: Long = WallPanelParser.DEFAULT_GAP_MS) 
 
     /** 喂入一个字节（0~255）；凑齐一帧返回事件，否则 null。 */
     fun feed(b: Int, nowMs: Long): WallPanelEvent? {
+        // 空缓冲时的 0x00 是线路空闲低电平 / 波特率不对时的误采样，不是任何帧的帧头：
+        // 不剪掉的话一串 0 会把 64 字节窗口占满、真码只剩尾巴，学习表就录进一条永不命中的长指纹
+        // （2026-12-10 台架在 1200 波特率下学出「62 个 00 + 0DF0」的 64 字节码，即此）
+        if (len == 0 && b == 0) {
+            lastByteAt = nowMs
+            return null
+        }
         if (len >= buf.size) drop(1)  // 丢弃最旧字节，给当前字节腾位置，不能把第 65 字节吞掉
         buf[len++] = b.toByte()
         lastByteAt = nowMs

@@ -3166,6 +3166,13 @@ class MainActivity : AppCompatActivity() {
      * id 直接读 prefs 而不是成员变量，故用局部 val 遮蔽了同名的 deviceId 成员。
      */
     private fun sendStatus(status: String) {
+        // Paho 回调线程、串口收帧线程都会直接调到这里；下文要读 currentMediaItem，ExoPlayer
+        // 只准主线程碰（否则抛 "Player is accessed on the wrong thread"、整条状态丢发），
+        // 所以先统一搬到主 looper，和 30s 定时心跳走同一队
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            statusHandler.post { sendStatus(status) }
+            return
+        }
         try {
             val deviceId = prefs.getString("device_id", null) ?: return
             val statusTopic = "xvj/device/$deviceId/status"
