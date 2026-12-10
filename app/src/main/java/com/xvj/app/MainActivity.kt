@@ -777,6 +777,8 @@ class MainActivity : AppCompatActivity() {
         private const val KARAOKE_FIRST_FRAME_MS = 8000L
         /** 副屏镜像与主路的漂移容忍：1s 一跳的对账超过这个差值就拖回主路位置 */
         private const val KARAOKE_MIRROR_DRIFT_MS = 700L
+        /** 点歌窗素材叠层与素材窗的漂移容忍：1s 一跳的对账超过这个差值就把叠层拖回素材窗播放头 */
+        private const val HDMI_MATERIAL_DRIFT_MS = 500L
         /** 派对不冷场：队列见底就从头重放；同一窗口内连续见底超过上限才认账收播（坏清单防空转） */
         private const val KARAOKE_REVIVE_WINDOW_MS = 60_000L
         private const val KARAOKE_REVIVE_MAX = 3
@@ -8857,7 +8859,11 @@ class MainActivity : AppCompatActivity() {
             if (isMain) fxColorMain = null else fxColorAux = null
         }
         val logo = if (isMain) logoMain else logoAux
-        val targets = windowViews.values.filter { it.parent === root } + listOfNotNull(logo.canvas)
+        // 点歌窗素材叠层与素材窗同列：五色/黑白要连它一起染（TextureView 才吃 RenderEffect）
+        val overlayTint = hdmiMaterialLayers.values.mapNotNull {
+            if (it.container.parent === root) it.container else null
+        }
+        val targets = windowViews.values.filter { it.parent === root } + overlayTint + listOfNotNull(logo.canvas)
         if (Build.VERSION.SDK_INT >= 31) {
             for (view in targets) applyLinearBurnEffect(view, argb)
             return
@@ -8981,6 +8987,8 @@ class MainActivity : AppCompatActivity() {
     /** 纯色 < 礼物 < 频闪亮帧 < 全关黑布 < 特效黑幕 < 运维文字：窗口重建或礼物起播后统一重排一次 */
     private fun restackFxLayers() {
         applyFxColor()
+        // 点歌窗叠层垫在纯色片之下（老系统色片是全屏压层，叠层压上去就漏染），并给礼物/点歌 MV 让位
+        for (layer in hdmiMaterialLayers.values) layer.container.bringToFront()
         fxColorMain?.bringToFront()
         fxColorAux?.bringToFront()
         giftMain.container?.bringToFront()
@@ -9243,8 +9251,6 @@ class MainActivity : AppCompatActivity() {
                     publishAck(cmdId, false, "CONFLICT")
                     return
                 }
-                // 起点对齐：点歌窗叠层追着素材窗当前位置起播，两处画面不至于差一大截
-                val syncPos = picks.firstNotNullOfOrNull { windowPlayers[it]?.currentPosition } ?: 0L
                 picks.forEach { playMaterialIn(it, file, folderKey, filename) }
                 // 2026-12-07 新口径：切 VJ 素材 = 点歌画面与声音一起收（与墙板切格同语义），不再「让位留声」。
                 // 先收歌再动点歌屏显隐：重挂入口看 active 闸门，收过的不会因为显隐又挂回来
@@ -9255,9 +9261,9 @@ class MainActivity : AppCompatActivity() {
                 // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
                 // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
                 applyHdmiVisibility(appliedScenes, listOf(folderKey))
-                // 点歌窗（HDMI）没有素材播放器，另盖一层静音叠层把同一只素材播上去；窗本身开没开都盖，
-                // 位置按它配置的矩形——点歌窗没有外接信号也照出画面
-                startHdmiMaterialLayers(file, folderKey, filename, syncPos)
+                // 点歌窗（HDMI）没有素材播放器，另给开着的点歌窗盖一层静音叠层（TextureView，特效染得上色），
+                // 位置按它配置的矩形；关着的窗不盖——那块地方本来就是素材窗在出同一只片
+                startHdmiMaterialLayers(file, folderKey, filename)
                 emitWallPanelCode(folderKey, "素材点播")
                 publishAck(cmdId, true)
                 sendStatus("online")
@@ -9349,41 +9355,51 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- 点歌窗（HDMI）素材叠层 ----------------
 
-    /** 点歌窗叠层：一扇窗一层 SurfaceView + 一只静音播放器（no-audio renderers，#348 防线） */
+    /**
+     * 点歌窗叠层：一扇开着的点歌窗一层 TextureView + 一只静音播放器（no-audio renderers，#348 防线）。
+     * 用 TextureView 而不是 SurfaceView：SurfaceView 是独立合成层，RenderEffect 染不上，
+     * 五色/黑白特效会在这块矩形里漏出来（老板 2026-12-10 口径：点歌窗素材层同样要染色）。
+     */
     private class HdmiMaterialLayer(
         val container: FrameLayout,
-        val surfaceView: SurfaceView,
-        val player: ExoPlayer
+        val player: ExoPlayer,
+        val file: File
     )
 
     private val hdmiMaterialLayers = mutableMapOf<String, HdmiMaterialLayer>()
+    private var hdmiMaterialSyncTick: Runnable? = null
 
     private fun isHdmiWindow(winId: String): Boolean =
         windowContentSigs[winId]?.startsWith("HDMI|") == true
 
     /**
-     * 素材点播接管点歌窗（2026-12-10 老板口径「DJ 素材要在所有屏幕上同步，包括点歌窗」：
-     * 点歌窗是 HDMI 采集窗，没有素材播放器，另盖一层 SurfaceView 把同一只素材静音播上去。
-     * 位置按窗口配置的矩形，窗开着/关着都盖（盖不依赖窗的显隐，显隐仍归 applyHdmiVisibility）；
+     * 素材点播接管点歌窗（2026-12-10 老板口径「DJ 素材要在所有屏幕上同步，包括点歌窗」）：
+     * 点歌窗是 HDMI 采集窗，没有素材播放器，另盖一层静音叠层把同一只素材播上去，位置按窗口配置的矩形。
+     * 只盖开着的点歌窗：关着的窗那块地方本来就是素材窗在出同一只片，再盖一层只是白烧一只解码器
+     * （2026-12-10 现场就是被这几只多余解码器顶到 lmkd 连环杀、App 闪退），还会和素材窗差半拍露一道缝。
      * 收播/墙板切格/整屏重建时整层拆掉（stopHdmiMaterialLayers）。
      */
-    private fun startHdmiMaterialLayers(file: File, folderKey: String, filename: String, syncPosMs: Long) {
+    private fun startHdmiMaterialLayers(file: File, folderKey: String, filename: String) {
+        // 同一只片已经在盖：素材窗刚被换片重头播，叠层跟着回 0，不为重复点播重开一遍解码器
+        if (hdmiMaterialLayers.isNotEmpty() &&
+            hdmiMaterialLayers.values.all { it.file.absolutePath == file.absolutePath }
+        ) {
+            for (layer in hdmiMaterialLayers.values) layer.player.seekTo(0)
+            ensureHdmiMaterialSyncTick()
+            logToFile("素材点播：$folderKey/$filename 点歌窗叠层复用（回 0 起播）", "INFO", "PLAYBACK", "MATERIAL")
+            return
+        }
+        // 先整层拆旧再建新：逐扇换会让新旧播放器同时活着，3 扇窗那一瞬就是 6 只解码器，内存尖峰顶穿 lmkd
+        stopHdmiMaterialLayers("换素材")
         for ((winId, view) in windowViews) {
             if (!isHdmiWindow(winId)) continue
+            if (view.visibility != View.VISIBLE) continue
             val root = view.parent as? FrameLayout ?: continue
             val lp = view.layoutParams as? FrameLayout.LayoutParams ?: continue
             if (lp.width <= 0 || lp.height <= 0) continue
-            hdmiMaterialLayers.remove(winId)?.let { old ->
-                (old.container.parent as? ViewGroup)?.removeView(old.container)
-                runCatching { old.player.setVideoSurface(null); old.player.release() }
-            }
-            val sv = SurfaceView(this).apply {
-                setZOrderMediaOverlay(true)
-                // 与 MV 层同口径：片子是 1080p 量级，缓冲别按点歌窗矩形开大
-                holder.setFixedSize(1920, 1080)
-            }
+            val tv = TextureView(this)
             val container = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-            container.addView(sv, FrameLayout.LayoutParams(
+            container.addView(tv, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             root.addView(container, FrameLayout.LayoutParams(lp.width, lp.height).apply {
                 leftMargin = lp.leftMargin
@@ -9392,25 +9408,59 @@ class MainActivity : AppCompatActivity() {
             })
             val player = buildExoPlayer().apply {
                 repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
-                setVideoSurfaceView(sv)
+                setVideoTextureView(tv)
                 setPlaybackSpeed(fxSpeedRate)
                 setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
                 prepare()
-                if (syncPosMs > 0L) seekTo(syncPosMs)
+                // 素材窗这轮换片也是从 0 起；叠层不 seek 旧播放头，起播先后差出的半秒由对账 tick 拖平
                 playWhenReady = true
             }
-            hdmiMaterialLayers[winId] = HdmiMaterialLayer(container, sv, player)
+            hdmiMaterialLayers[winId] = HdmiMaterialLayer(container, player, file)
             logToFile("素材点播：$folderKey/$filename → 点歌窗 $winId（${if (root === flSurface) "主屏" else "副屏"}）",
                 "INFO", "PLAYBACK", "MATERIAL")
         }
-        if (hdmiMaterialLayers.isNotEmpty()) {
-            // 叠层后加：特效正开着（旋转/缩放）时立刻补上当前变换，别等下一次特效帧
-            applyFxTransforms()
-            restackFxLayers()
+        if (hdmiMaterialLayers.isEmpty()) {
+            logToFile("素材点播：点歌窗都关着，不盖叠层（$folderKey/$filename 由素材窗出画）",
+                "INFO", "PLAYBACK", "MATERIAL")
+            return
         }
+        // 叠层后加：特效正开着（旋转/缩放）时立刻补上当前变换，别等下一次特效帧
+        applyFxTransforms()
+        restackFxLayers()
+        ensureHdmiMaterialSyncTick()
+    }
+
+    /**
+     * 叠层对账：叠层与素材窗各解各的，起播时刻差半秒、长播还各自漂；1s 一跳，
+     * 超过容忍值就把叠层拖回素材窗的播放头（素材窗之间同步，取第一只在放的当基准）。
+     */
+    private fun ensureHdmiMaterialSyncTick() {
+        if (hdmiMaterialSyncTick != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                if (hdmiMaterialLayers.isEmpty()) {
+                    hdmiMaterialSyncTick = null
+                    return
+                }
+                val ref = windowPlayers.values.firstOrNull { it.isPlaying }
+                if (ref != null) {
+                    val refPos = ref.currentPosition
+                    for (layer in hdmiMaterialLayers.values) {
+                        if (kotlin.math.abs(layer.player.currentPosition - refPos) > HDMI_MATERIAL_DRIFT_MS) {
+                            layer.player.seekTo(refPos)
+                        }
+                    }
+                }
+                mqttHandler.postDelayed(this, 1000L)
+            }
+        }
+        hdmiMaterialSyncTick = tick
+        mqttHandler.postDelayed(tick, 1000L)
     }
 
     private fun stopHdmiMaterialLayers(reason: String) {
+        hdmiMaterialSyncTick?.let { mqttHandler.removeCallbacks(it) }
+        hdmiMaterialSyncTick = null
         if (hdmiMaterialLayers.isEmpty()) return
         for (layer in hdmiMaterialLayers.values) {
             // 先让播放器松开 Surface 再摘视图（与 MV 层同理，反着来渲染器当场报 FAILED_RUNTIME_CHECK）
@@ -9427,18 +9477,12 @@ class MainActivity : AppCompatActivity() {
      * 结束派对收素材（2026-12-07 老板口径「结束派对键要对 VJ 素材也生效」）：
      * 点播过的窗收回本格轮播，与墙板切格同口径（follow 窗按当前触发源解回）。
      * 没有点播窗时什么都不动，返回是否真收过——点歌与素材都可能单独存在，stop 两边都要幂等。
+     * 点歌窗显隐不在这里判：收回后由控制入口按 K歌模式统一重判（老板 2026-12-10 口径）。
      */
     private fun restoreOnDemandMaterials(): Boolean {
-        // 点歌窗叠层与素材窗点播记同一本账：结束派对一起收；收回后点歌窗显隐按当前落点重新判一次
+        // 点歌窗素材叠层与素材窗点播记同一本账：结束派对一起收
         val hadHdmiLayers = hdmiMaterialLayers.isNotEmpty()
         if (hadHdmiLayers) stopHdmiMaterialLayers("结束派对")
-        if (onDemandFolders.isEmpty()) {
-            if (hadHdmiLayers) {
-                applyHdmiVisibility(appliedScenes)
-                sendStatus("online")
-            }
-            return hadHdmiLayers
-        }
         val scenes = appliedScenes ?: return hadHdmiLayers
         var restored = 0
         for (winId in onDemandFolders.keys.toList()) {
@@ -9453,7 +9497,6 @@ class MainActivity : AppCompatActivity() {
         }
         if (restored > 0) {
             logToFile("结束派对：点播素材收回本格轮播（$restored 扇窗）", "INFO", "PLAYBACK", "MATERIAL")
-            sendStatus("online")
         }
         return restored > 0 || hadHdmiLayers
     }
@@ -10237,6 +10280,11 @@ class MainActivity : AppCompatActivity() {
                 logToFile("点歌控制：当前没有在播的点歌，stop 按已收处理", "INFO", "PLAYBACK", "SONG")
             }
             restoreOnDemandMaterials()
+            // 老板 2026-12-10 定调：「结束派对」= 被 DJ/派对占用的点歌画面还给点歌机。
+            // 声音随上面收歌停掉、自动回到点歌机；画面按落回的 K歌素材夹重判点歌窗显隐，
+            // 素材（原 DJ 格关掉的窗、被叠层占着的矩形）在这一步一起还原成 K歌模式。
+            applyHdmiVisibility(appliedScenes)
+            sendStatus("online")
             publishAck(cmdId, true)
             return
         }

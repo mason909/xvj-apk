@@ -40,7 +40,7 @@ test('DJ（A30）all 口径切每块屏的每一扇素材窗（共享组只调�
   assert.match(method, /if \(folderKey == "A30"\)/);
   assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
-  assert.ok(method.indexOf('startHdmiMaterialLayers(file, folderKey, filename, syncPos)') < method.indexOf('素材板块原逻辑'),
+  assert.ok(method.indexOf('startHdmiMaterialLayers(file, folderKey, filename)') < method.indexOf('素材板块原逻辑'),
     '点歌窗叠层只挂在 DJ 分支里');
 });
 
@@ -73,19 +73,28 @@ test('旧版 main/second 口径仍按屏挑窗（同名窗优先、通用窗兜�
   assert.match(anyPlayerOn, /rootOfWinView\(it\.key\) === root && windowPlayers\.containsKey\(it\.key\)/);
 });
 
-test('素材点播同时盖点歌窗：每扇 HDMI 窗一层静音叠层，起点追素材窗播放头', () => {
-  assert.match(method, /startHdmiMaterialLayers\(file, folderKey, filename, syncPos\)/);
+test('素材点播同时盖点歌窗：只盖开着的窗，TextureView 承载，复用解码器并对账播放头', () => {
+  assert.match(method, /startHdmiMaterialLayers\(file, folderKey, filename\)/);
   assert.match(source, /stopHdmiMaterialLayers\("点歌接管点歌窗"\)/);
   assert.match(source, /stopHdmiMaterialLayers\("整屏重建"\)/);
   const layers = methodBody('startHdmiMaterialLayers');
   assert.match(layers, /if \(!isHdmiWindow\(winId\)\) continue/);
-  assert.match(layers, /setFixedSize\(1920, 1080\)/);
-  assert.match(layers, /setMediaItems\(listOf\(MediaItem\.fromUri\(Uri\.fromFile\(file\)\)\)\)/);
-  assert.match(layers, /seekTo\(syncPosMs\)/);
+  assert.match(layers, /if \(view\.visibility != View\.VISIBLE\) continue/, '关着的点歌窗不盖（那块地方素材窗已经在出同一只片）');
+  assert.match(layers, /setVideoTextureView\(tv\)/, 'TextureView 才吃 RenderEffect，五色/黑白染得上');
+  assert.match(layers, /stopHdmiMaterialLayers\("换素材"\)/, '先整层拆旧再建新，避免 6 只解码器同时活着');
+  assert.match(layers, /ensureHdmiMaterialSyncTick\(\)/);
+  assert.match(layers, /all \{ it\.file\.absolutePath == file\.absolutePath \}/, '同一只片复用叠层，不重开解码器');
   assert.match(layers, /applyFxTransforms\(\)/, '叠层后加要把当前旋转/缩放补上');
+  const tick = methodBody('ensureHdmiMaterialSyncTick');
+  assert.match(tick, /seekTo\(refPos\)/, '漂移超容忍值要拖回素材窗播放头');
   const transforms = methodBody('applyFxTransforms');
   assert.match(transforms, /for \(layer in hdmiMaterialLayers\.values\) \{[\s\S]*?layer\.container\.rotation = deg/,
     '旋转/缩放要带着点歌窗叠层一起动');
+  const colorLayer = methodBody('applyFxColorLayer');
+  assert.match(colorLayer, /hdmiMaterialLayers\.values\.mapNotNull \{/, '五色/黑白要连点歌窗叠层一起染');
+  const restack = methodBody('restackFxLayers');
+  assert.match(restack, /for \(layer in hdmiMaterialLayers\.values\) layer\.container\.bringToFront\(\)/,
+    '叠层垫在纯色片之下、给礼物与点歌 MV 让位');
 });
 
 test('旧版 main/second 仍按目标屏优先、另一块兜底', () => {
@@ -100,6 +109,14 @@ test('两块屏都没有可播素材窗时保持 CONFLICT', () => {
   assert.match(method, /publishAck\(cmdId, false, "CONFLICT"\)/);
   assert.match(method, /if \(picks\.isEmpty\(\)\)/);
   assert.match(method, /if \(winId == null\)/);
+});
+
+test('结束派对=点歌画面/声音还给点歌机：收回点播后按 K歌模式重判点歌窗显隐', () => {
+  const ctrl = methodBody('controlSong');
+  assert.match(ctrl, /if \(op == "stop"\) \{[\s\S]*?stopKaraoke\(\)[\s\S]*?restoreOnDemandMaterials\(\)[\s\S]*?applyHdmiVisibility\(appliedScenes\)/,
+    'stop 先收歌收素材，再按落回的 K歌夹重判点歌窗显隐');
+  const restore = methodBody('restoreOnDemandMaterials');
+  assert.doesNotMatch(restore, /applyHdmiVisibility/, '显隐只在结束派对入口统一重判，收回本身不碰');
 });
 
 test('换片只在拿到播放器后进行，日志带实际窗口与屏', () => {

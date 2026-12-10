@@ -140,7 +140,9 @@ test('五色先灰度化再线性加深，Android 12 起直接染素材与 LOGO'
   assert.match(burn, /0f, \(g - 1f\) \* 255f,/);
   assert.match(burn, /0f, \(b - 1f\) \* 255f,/);
   const targets = method('applyFxColorLayer');
-  assert.match(targets, /windowViews\.values\.filter \{ it\.parent === root \} \+ listOfNotNull\(logo\.canvas\)/);
+  assert.match(targets, /val overlayTint = hdmiMaterialLayers\.values\.mapNotNull \{/,
+    '点歌窗素材叠层要和素材窗同一口径染色');
+  assert.match(targets, /windowViews\.values\.filter \{ it\.parent === root \} \+ overlayTint \+ listOfNotNull\(logo\.canvas\)/);
   assert.match(targets, /Build\.VERSION\.SDK_INT >= 31\) \{\s*for \(view in targets\) applyLinearBurnEffect\(view, argb\)/);
 });
 
