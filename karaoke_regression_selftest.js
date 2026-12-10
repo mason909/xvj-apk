@@ -48,6 +48,9 @@ const refresh = method('refreshGiftLayout');
 const songFiles = method('songFilesOf');
 const heal = method('healKaraokeStall');
 const tick = method('armKaraokeTick');
+const surfaceViewFn = method('newKaraokeSurfaceView');
+const windowBoxes = method('karaokeWindowBoxes');
+const mirror = method('syncKaraokeMirror');
 
 test('命令分发：song_play/song_control 都挂 ackDone 并转主线程处理，点歌还带上 PAD 的队列序', () => {
   assert.match(dispatch, /^"song_play" -> \{[\s\S]*ackDone = true[\s\S]*mqttHandler\.post \{ startSong\(/);
@@ -92,17 +95,38 @@ test('有声播放器只在 xvj-audio 线程被碰：全项目唯一的 withAudi
   assert.doesNotMatch(outsideStart, /\.prepare\(\)|\.release\(\)|\.seekTo|p\.volume =/);
 });
 
-test('MV 层按扩展名挂：视频出画面、音频只出声；层挂在主屏根、bbox 用礼物同口径的可见窗包络', () => {
-  assert.match(attach, /if \(!video \|\| root == null \|\| root\.width <= 0\) \{/);
-  assert.match(attach, /detachKaraokeLayer\(\)[\s\S]*p\.setVideoSurface\(null\)/);
-  assert.match(attach, /giftWindowMembers\(root, appliedScenes\)/);
+test('MV 层按扩展名挂：视频出画面、音频只出声；有点歌窗就只盖可见点歌窗包络，没有才回退旧口径包络', () => {
+  assert.match(attach, /if \(!video \|\| mainRoot == null \|\| mainRoot\.width <= 0\) \{/);
+  assert.match(attach, /val boxes = karaokeWindowBoxes\(\)/);
+  assert.match(attach, /envelopeOf\(giftWindowMembers\(mainRoot, appliedScenes\)\)/);
   assert.match(attach, /tag = KARAOKE_TAG/);
-  assert.match(attach, /root\.addView\(c,/);
+  assert.match(attach, /mainRoot\.addView\(c,/);
   assert.match(main, /private fun isKaraokeVideo\(name: String\): Boolean = name\.substringAfterLast\('\.', ""\)\.lowercase\(\) in VIDEO_EXTS/);
   // 起播按这一支的扩展名定画面，换曲时也照样翻
   assert.match(startSong, /karaoke\.videoOn = isKaraokeVideo\(queue\[idx\]\.name\)[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
   // 换曲翻画面层时要在落地前再核一遍：这期间收播/换歌就不能把空层挂上去
   assert.match(listener, /val video = isKaraokeVideo\(name\)[\s\S]*if \(video != karaoke\.videoOn\)[\s\S]*runOnUiThread \{\s*\n\s*if \(karaoke\.active && karaoke\.player === p && karaoke\.videoOn == video\) attachKaraokeLayer\(video\)/);
+});
+
+test('MTV 只认点歌窗（2026-12-10 老板口径）：可见 HDMI 窗包络；全关只出声；没配点歌窗才回退旧口径', () => {
+  assert.match(windowBoxes, /if \(view\.parent !== root \|\| !isHdmiWindow\(winId\)\) continue/);
+  assert.match(windowBoxes, /if \(view\.visibility != View\.VISIBLE\) continue/);
+  assert.match(windowBoxes, /return if \(!configured\) null else boxes/);
+  assert.match(attach, /mainBox = boxes\.firstOrNull \{ it\.first === mainRoot \}\?\.second/);
+  assert.match(attach, /auxBox = auxRoot\?\.let \{ r -> boxes\.firstOrNull \{ it\.first === r \}\?\.second \}/);
+  assert.match(attach, /if \(mainBox == null && auxBox == null\) \{[\s\S]*?detachKaraokeLayerSafely\(\)[\s\S]*?detachKaraokeAuxLayerSafely\(\)[\s\S]*?return/);
+});
+
+test('副屏点歌窗镜像：静音独立播放器跟主路队列/播放头对账，收播一并释放', () => {
+  assert.match(mirror, /if \(karaoke\.auxSurfaceView == null\) \{\s*\n\s*releaseKaraokeMirror\(\)/);
+  assert.match(mirror, /val m = karaoke\.auxPlayer \?: buildExoPlayer\(\)\.also \{ karaoke\.auxPlayer = it \}/);
+  assert.match(mirror, /KARAOKE_MIRROR_DRIFT_MS/);
+  assert.match(mirror, /m\.playWhenReady = p\.playWhenReady/);
+  assert.match(main, /private const val KARAOKE_MIRROR_DRIFT_MS = 700L/);
+  assert.match(tick, /syncKaraokeMirror\(\)/);
+  assert.match(stop, /detachKaraokeAuxLayer\(\)/);
+  assert.match(main, /private fun detachKaraokeAuxLayerSafely\(\)/);
+  assert.match(main, /karaoke\.auxContainer\?\.bringToFront\(\)/);
 });
 
 test('层级：点歌层在礼物之上、频闪亮帧之下（黑幕始终压得住）', () => {
@@ -233,21 +257,20 @@ test('定格账四处复位：起播、换曲、收播、纹理重建都重新�
   assert.match(listener, /karaoke\.durationMs = 0L[\s\S]{0,80}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
   assert.match(stop, /karaoke\.videoOn = false[\s\S]{0,80}karaoke\.frameAt = 0L[\s\S]{0,80}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0[\s\S]*detachKaraokeLayer\(\)/);
   // SurfaceView 的 Surface 新生（重建/重挂）后同样按首帧重新宽限
-  assert.match(attach, /override fun surfaceCreated\(h: SurfaceHolder\) \{\s*\n\s*karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
+  assert.match(surfaceViewFn, /override fun surfaceCreated\(h: SurfaceHolder\) \{[\s\S]{0,300}karaoke\.frameAt = SystemClock\.elapsedRealtime\(\)[\s\S]{0,120}karaoke\.frameSeen = false[\s\S]{0,80}karaoke\.healStep = 0/);
 });
 
 test('MV 画布：SurfaceView 走独立硬件合成（冷启动首帧不再等 HWUI 整窗重绘）；Surface 归 holder 不归我们 release', () => {
-  const karaokeState = main.slice(main.indexOf('private class KaraokeState'), main.indexOf('private class KaraokeState') + 1200);
+  const karaokeState = main.slice(main.indexOf('private class KaraokeState'), main.indexOf('private val karaoke = '));
   assert.match(karaokeState, /var surfaceView: SurfaceView\? = null/);
   assert.match(karaokeState, /@Volatile var videoSurface: Surface\? = null/);
   assert.doesNotMatch(karaokeState, /var videoSt: SurfaceTexture\? = null/);
   // 画布钉在片源分辨率（1080p），别按 4K 包络开三块大缓冲；媒体叠层位保证盖过 PlayerView 这类默认底层 SurfaceView
-  assert.match(attach, /val sv = SurfaceView\(this\)\.apply \{/);
-  assert.match(attach, /setZOrderMediaOverlay\(true\)/);
-  assert.match(attach, /holder\.setFixedSize\(1920, 1080\)/);
+  assert.match(surfaceViewFn, /setZOrderMediaOverlay\(true\)/);
+  assert.match(surfaceViewFn, /holder\.setFixedSize\(1920, 1080\)/);
   // 挂/摘 Surface 都在 xvj-audio 线程，靠 karaoke.player 引用比对作废在途回调
-  assert.match(attach, /surfaceCreated[\s\S]{0,500}p\.setVideoSurface\(s\)/);
-  assert.match(attach, /surfaceDestroyed[\s\S]{0,400}p\.setVideoSurface\(null\)/);
+  assert.match(surfaceViewFn, /surfaceCreated[\s\S]{0,900}p\.setVideoSurface\(s\)/);
+  assert.match(surfaceViewFn, /surfaceDestroyed[\s\S]{0,700}p\.setVideoSurface\(null\)/);
   // 收播只放播放器：holder 给的 Surface 生命周期归 SurfaceView，这里不许 release
   assert.match(stop, /karaokeHandler\.post \{\s*\n\s*if \(p != null\) runCatching \{ p\.release\(\) \}\s*\n\s*\}/);
   assert.doesNotMatch(stop, /it\.release\(\)/);

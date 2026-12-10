@@ -36,9 +36,9 @@ function test(name, fn) {
   console.log(`ok ${passed} - ${name}`);
 }
 
-test('all 口径在主副两块根上各找同目录素材窗', () => {
+test('all 口径切每块屏的每一扇素材窗（共享组只调基准那一路）', () => {
   assert.match(method, /if \(target == "all"\)/);
-  assert.match(method, /roots\.mapNotNull \{ root ->\s+materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)\s+\}/);
+  assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
 });
 
@@ -62,10 +62,20 @@ test('同目录窗口优先共享组基准且只认有解码器的窗', () => {
   assert.match(windowOn, /onFolder\.firstOrNull \{ winShareGroup\[it\]\?\.leaderId == it \}/);
 });
 
-test('同目录没有素材窗时按屏退回该屏通用素材窗', () => {
+test('旧版 main/second 口径仍按屏挑窗（同名窗优先、通用窗兜底）', () => {
   assert.match(method, /materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)/);
-  assert.match(method, /roots\.none \{ materialWindowOn\(folderKey, it\) != null \}/);
   assert.match(anyPlayerOn, /rootOfWinView\(it\.key\) === root && windowPlayers\.containsKey\(it\.key\)/);
+});
+
+test('素材点播同时盖点歌窗：每扇 HDMI 窗一层静音叠层，起点追素材窗播放头', () => {
+  assert.match(method, /startHdmiMaterialLayers\(file, folderKey, filename, syncPos\)/);
+  assert.match(source, /stopHdmiMaterialLayers\("点歌接管点歌窗"\)/);
+  assert.match(source, /stopHdmiMaterialLayers\("整屏重建"\)/);
+  const layers = methodBody('startHdmiMaterialLayers');
+  assert.match(layers, /if \(!isHdmiWindow\(winId\)\) continue/);
+  assert.match(layers, /setFixedSize\(1920, 1080\)/);
+  assert.match(layers, /setMediaItems\(listOf\(MediaItem\.fromUri\(Uri\.fromFile\(file\)\)\)\)/);
+  assert.match(layers, /seekTo\(syncPosMs\)/);
 });
 
 test('旧版 main/second 仍按目标屏优先、另一块兜底', () => {

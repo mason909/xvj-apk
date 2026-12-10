@@ -441,6 +441,17 @@ class MainActivity : AppCompatActivity() {
         /** 画布当前那块 Surface：holder 给的生命周期，不归我们 release；xvj-audio 线程按它挂播放器 */
         @Volatile var videoSurface: Surface? = null
         @Volatile var player: ExoPlayer? = null
+        /**
+         * 副屏点歌窗那一路的镜像（2026-12-10 老板口径「MTV 只在点歌窗里播」）：
+         * 点歌窗可以主副屏各挂一扇，一只 ExoPlayer 只能喂一块 Surface，副屏另起一路静音镜像跟主路对齐；
+         * 主线程只读写 container/surfaceView，player 由 xvj-audio 线程建与放（同主路口径）。
+         */
+        var auxContainer: FrameLayout? = null
+        @Volatile var auxSurfaceView: SurfaceView? = null
+        @Volatile var auxVideoSurface: Surface? = null
+        @Volatile var auxPlayer: ExoPlayer? = null
+        /** 镜像当前挂没挂画面（xvj-audio 线程专用）：Surface 没变就不重复 setVideoSurface */
+        @Volatile var auxSurfaceBound: Surface? = null
         @Volatile var folderKey: String = ""
         /** 换代计数：收播/重新起播后旧的延迟任务与回调一律作废 */
         @Volatile var token: Int = 0
@@ -764,6 +775,8 @@ class MainActivity : AppCompatActivity() {
         private const val KARAOKE_STALL_MS = 3000L
         /** 首帧宽限：台架实测起播后首帧可超 3s（4K 素材窗与 HDMI 采集抢 VPU），别把冷启动判成定格 */
         private const val KARAOKE_FIRST_FRAME_MS = 8000L
+        /** 副屏镜像与主路的漂移容忍：1s 一跳的对账超过这个差值就拖回主路位置 */
+        private const val KARAOKE_MIRROR_DRIFT_MS = 700L
         /** 派对不冷场：队列见底就从头重放；同一窗口内连续见底超过上限才认账收播（坏清单防空转） */
         private const val KARAOKE_REVIVE_WINDOW_MS = 60_000L
         private const val KARAOKE_REVIVE_MAX = 3
@@ -2860,6 +2873,8 @@ class MainActivity : AppCompatActivity() {
             logToFile("${noun}触发 ${describeSource(source)}：点歌让位，画面与声音一起收掉", "INFO", cat, "SONG")
             sendStatus("online")
         }
+        // 素材点播盖在点歌窗上的叠层同口径让位：切格是最高权限，点歌窗显隐随下面的落地重判
+        stopHdmiMaterialLayers("${noun}切格")
         val scenes = appliedScenes
         if (scenes == null) {
             // 停止（云端 action:'stop'）连"已应用配置"一起清掉。墙板按键是现场的开机键：
@@ -6332,6 +6347,8 @@ class MainActivity : AppCompatActivity() {
         // 试播必须先于播放器释放前清账：这些窗口马上就要照新配置重建，
         // 留着旧快照只会让收尾回调对着已释放的实例写状态（见 abortAllPreviews）
         abortAllPreviews("场景配置重建")
+        // 素材点播盖在点歌窗上的叠层：窗马上要重建，叠层先收，别让它浮在新窗上
+        stopHdmiMaterialLayers("整屏重建")
 
         // 释放旧的窗口播放器
         windowPlayers.values.forEach { it.release() }
@@ -8438,6 +8455,8 @@ class MainActivity : AppCompatActivity() {
         stopAllGifts()
         // 点歌层同理：退出/停播/释放窗口一并收掉（点歌是全机唯一出声源，收干净不留尾音）
         stopKaraoke()
+        // 素材点播盖在点歌窗上的叠层同捆收掉
+        stopHdmiMaterialLayers("窗口全部释放")
         // 同 applySceneConfigs：先清试播账，再放播放器（否则看门狗/回调会对着已释放实例恢复）
         abortAllPreviews("窗口全部释放")
         windowPlayers.values.forEach { it.release() }
@@ -8968,6 +8987,7 @@ class MainActivity : AppCompatActivity() {
         giftAux.container?.bringToFront()
         // 点歌 MV 层在礼物之上、频闪亮帧之下：频闪和黑幕始终压得住点歌画面
         karaoke.container?.bringToFront()
+        karaoke.auxContainer?.bringToFront()
         fxStrobeMain?.bringToFront()
         fxStrobeAux?.bringToFront()
         panelBlackout?.bringToFront()
@@ -9161,6 +9181,12 @@ class MainActivity : AppCompatActivity() {
             return
         }
         picks.forEach { (winId, keys) -> playFolderInWindow(winId, keys.second) }
+        // 点歌窗显隐跟着落到的格走（与 PAD 素材点播/墙板同口径）：MTV 只在可见点歌窗里出画面。
+        // 只在落到的格确实开了点歌屏（模式>0）时才重判，模式 0 不主动关窗——别把现场本来开着的点歌窗关掉。
+        val landed = all.map { (_, keys) -> keys.second }.distinct()
+        if (landed.any { playSettingsOf(appliedScenes, it).hdmiMode > 0 }) {
+            applyHdmiVisibility(appliedScenes, landed)
+        }
         logToFile("派对背景素材：曲库 $songFolder → ${describe(picks)}（${picks.size} 扇窗），点歌继续",
             "INFO", "PLAYBACK", "MATERIAL")
     }
@@ -9195,18 +9221,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (target == "all") {
-            // 每块屏各自兜底：房间的素材窗未必绑在同一个目录（常见是自动选 A01），不能因为主屏命中就漏掉副屏
-            val picks = roots.mapNotNull { root ->
-                materialWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
-            }
+            // 2026-12-10 修「DJ 素材只在第二幕播」：一块屏上会同时挂着第一幕/第二幕的窗（台架主屏叠着两扇 A 窗、
+            // 副屏=A 窗 + B 窗），原先每屏只挑一扇，被叠住/另一幕的窗全部漏切。老板口径：所有屏幕上同步。
+            // 共享组的跟随窗没有播放器，由基准窗那一路代记账（playMaterialIn 里写）。
+            val picks = videoSurfaces.keys
+                .filter { windowPlayers.containsKey(it) }
+                .sorted()
+                .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
             if (picks.isEmpty()) {
                 logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
                 publishAck(cmdId, false, "CONFLICT")
                 return
             }
-            if (roots.none { materialWindowOn(folderKey, it) != null }) {
-                logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
-            }
+            // 起点对齐：点歌窗叠层追着素材窗当前位置起播，两处画面不至于差一大截
+            val syncPos = picks.firstNotNullOfOrNull { windowPlayers[it]?.currentPosition } ?: 0L
             picks.forEach { playMaterialIn(it, file, folderKey, filename) }
             // 2026-12-07 新口径：切 VJ 素材 = 点歌画面与声音一起收（与墙板切格同语义），不再「让位留声」。
             // 先收歌再动点歌屏显隐：重挂入口看 active 闸门，收过的不会因为显隐又挂回来
@@ -9217,6 +9245,9 @@ class MainActivity : AppCompatActivity() {
             // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
             // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
+            // 点歌窗（HDMI）没有素材播放器，另盖一层静音叠层把同一只素材播上去（2026-12-10 老板口径：
+            // DJ 素材要覆盖点歌窗；窗本身开没开都盖，位置就按它配置的矩形）
+            startHdmiMaterialLayers(file, folderKey, filename, syncPos)
             emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
             sendStatus("online")
@@ -9283,14 +9314,95 @@ class MainActivity : AppCompatActivity() {
             "INFO", "PLAYBACK", "MATERIAL")
     }
 
+    // ---------------- 点歌窗（HDMI）素材叠层 ----------------
+
+    /** 点歌窗叠层：一扇窗一层 SurfaceView + 一只静音播放器（no-audio renderers，#348 防线） */
+    private class HdmiMaterialLayer(
+        val container: FrameLayout,
+        val surfaceView: SurfaceView,
+        val player: ExoPlayer
+    )
+
+    private val hdmiMaterialLayers = mutableMapOf<String, HdmiMaterialLayer>()
+
+    private fun isHdmiWindow(winId: String): Boolean =
+        windowContentSigs[winId]?.startsWith("HDMI|") == true
+
+    /**
+     * 素材点播接管点歌窗（2026-12-10 老板口径「DJ 素材要在所有屏幕上同步，包括点歌窗」：
+     * 点歌窗是 HDMI 采集窗，没有素材播放器，另盖一层 SurfaceView 把同一只素材静音播上去。
+     * 位置按窗口配置的矩形，窗开着/关着都盖（盖不依赖窗的显隐，显隐仍归 applyHdmiVisibility）；
+     * 收播/墙板切格/整屏重建时整层拆掉（stopHdmiMaterialLayers）。
+     */
+    private fun startHdmiMaterialLayers(file: File, folderKey: String, filename: String, syncPosMs: Long) {
+        for ((winId, view) in windowViews) {
+            if (!isHdmiWindow(winId)) continue
+            val root = view.parent as? FrameLayout ?: continue
+            val lp = view.layoutParams as? FrameLayout.LayoutParams ?: continue
+            if (lp.width <= 0 || lp.height <= 0) continue
+            hdmiMaterialLayers.remove(winId)?.let { old ->
+                (old.container.parent as? ViewGroup)?.removeView(old.container)
+                runCatching { old.player.setVideoSurface(null); old.player.release() }
+            }
+            val sv = SurfaceView(this).apply {
+                setZOrderMediaOverlay(true)
+                // 与 MV 层同口径：片子是 1080p 量级，缓冲别按点歌窗矩形开大
+                holder.setFixedSize(1920, 1080)
+            }
+            val container = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+            container.addView(sv, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            root.addView(container, FrameLayout.LayoutParams(lp.width, lp.height).apply {
+                leftMargin = lp.leftMargin
+                topMargin = lp.topMargin
+                gravity = Gravity.TOP or Gravity.START
+            })
+            val player = buildExoPlayer().apply {
+                repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
+                setVideoSurfaceView(sv)
+                setPlaybackSpeed(fxSpeedRate)
+                setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
+                prepare()
+                if (syncPosMs > 0L) seekTo(syncPosMs)
+                playWhenReady = true
+            }
+            hdmiMaterialLayers[winId] = HdmiMaterialLayer(container, sv, player)
+            logToFile("素材点播：$folderKey/$filename → 点歌窗 $winId（${if (root === flSurface) "主屏" else "副屏"}）",
+                "INFO", "PLAYBACK", "MATERIAL")
+        }
+        if (hdmiMaterialLayers.isNotEmpty()) restackFxLayers()
+    }
+
+    private fun stopHdmiMaterialLayers(reason: String) {
+        if (hdmiMaterialLayers.isEmpty()) return
+        for (layer in hdmiMaterialLayers.values) {
+            // 先让播放器松开 Surface 再摘视图（与 MV 层同理，反着来渲染器当场报 FAILED_RUNTIME_CHECK）
+            runCatching { layer.player.setVideoSurface(null); layer.player.release() }
+            (layer.container.parent as? ViewGroup)?.removeView(layer.container)
+        }
+        val n = hdmiMaterialLayers.size
+        hdmiMaterialLayers.clear()
+        logToFile("素材点播：点歌窗叠层收回（$n 扇，$reason）", "INFO", "PLAYBACK", "MATERIAL")
+        restackFxLayers()
+    }
+
     /**
      * 结束派对收素材（2026-12-07 老板口径「结束派对键要对 VJ 素材也生效」）：
      * 点播过的窗收回本格轮播，与墙板切格同口径（follow 窗按当前触发源解回）。
      * 没有点播窗时什么都不动，返回是否真收过——点歌与素材都可能单独存在，stop 两边都要幂等。
      */
     private fun restoreOnDemandMaterials(): Boolean {
-        if (onDemandFolders.isEmpty()) return false
-        val scenes = appliedScenes ?: return false
+        // 点歌窗叠层与素材窗点播记同一本账：结束派对一起收；收回后点歌窗显隐按当前落点重新判一次
+        val hadHdmiLayers = hdmiMaterialLayers.isNotEmpty()
+        if (hadHdmiLayers) stopHdmiMaterialLayers("结束派对")
+        if (onDemandFolders.isEmpty()) {
+            if (hadHdmiLayers) {
+                applyHdmiVisibility(appliedScenes)
+                sendStatus("online")
+            }
+            return hadHdmiLayers
+        }
+        val scenes = appliedScenes ?: return hadHdmiLayers
         var restored = 0
         for (winId in onDemandFolders.keys.toList()) {
             val folder = windowContentOf(scenes, winId)?.let { resolveWindowFolder(scenes, it, winId) }
@@ -9306,7 +9418,7 @@ class MainActivity : AppCompatActivity() {
             logToFile("结束派对：点播素材收回本格轮播（$restored 扇窗）", "INFO", "PLAYBACK", "MATERIAL")
             sendStatus("online")
         }
-        return restored > 0
+        return restored > 0 || hadHdmiLayers
     }
 
     private fun windowContentOf(scenes: JSONObject, winId: String): JSONObject? {
@@ -9434,7 +9546,8 @@ class MainActivity : AppCompatActivity() {
         }
         // 点歌 MV 层跟着可见窗包络走（换格/重建后不骑在空屏上）；正在播视频才重挂
         if (karaoke.active && karaoke.videoOn) attachKaraokeLayer(true)
-        if (giftMain.player != null || giftAux.player != null || karaoke.container != null) restackFxLayers()
+        if (giftMain.player != null || giftAux.player != null ||
+            karaoke.container != null || karaoke.auxContainer != null) restackFxLayers()
     }
 
     private fun resumeGiftRoots(scenes: JSONObject? = appliedScenes) {
@@ -9595,6 +9708,8 @@ class MainActivity : AppCompatActivity() {
                     if (karaoke.active && karaoke.player === p && karaoke.videoOn == video) attachKaraokeLayer(video)
                 }
             }
+            // 副屏镜像跟着换歌（xvj-audio 线程：监听本来就在这条 looper 上）
+            syncKaraokeMirror()
         }
 
         override fun onPlaybackStateChanged(state: Int) {
@@ -9639,6 +9754,7 @@ class MainActivity : AppCompatActivity() {
                 val d = p.duration
                 if (d > 0) karaoke.durationMs = d
                 karaoke.playing = p.isPlaying
+                syncKaraokeMirror()
                 healKaraokeStall(p)
                 karaokeHandler.postDelayed(this, 1000L)
             }
@@ -9699,81 +9815,221 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * MV 视频层（主线程）：只在当前这支是视频时挂，盖主屏可见素材窗的包络矩形（与礼物同口径），没有可见窗兜底整屏；
-     * 不想出画面（或没有主屏根）时收层，并把画面从播放器上摘掉。层级由 restackFxLayers 统一排在礼物之上、频闪之下。
+     * MV 视频层（主线程）。
+     * 老板口径（2026-12-10）：派对 MTV 只在点歌窗里播——每块根上盖可见点歌窗（HDMI）的包络矩形，
+     * 副屏那一路由静音镜像播放器喂（syncKaraokeMirror）；点歌窗没有信号输入也照画不误（SurfaceView 直接合成）。
+     * 房间配了点歌窗但全关：MV 只出声不出画面；房间压根没配点歌窗：回退旧口径（主屏可见素材窗包络/整屏）。
+     * 层级由 restackFxLayers 统一排在礼物之上、频闪之下。
      * videoOn 只由文件扩展名决定，这里不反写它：主屏根暂时不在时，refreshGiftLayout 会照这个意图重试挂层。
      */
     private fun attachKaraokeLayer(video: Boolean) {
-        val root = flSurface
-        if (!video || root == null || root.width <= 0) {
+        val mainRoot = flSurface
+        if (!video || mainRoot == null || mainRoot.width <= 0) {
             detachKaraokeLayerSafely()
+            detachKaraokeAuxLayerSafely()
             return
         }
-        val members = giftWindowMembers(root, appliedScenes)
-        val bbox = (if (members.isEmpty()) null else run {
-            var minX = members[0].left
-            var minY = members[0].top
-            var maxX = minX + members[0].width
-            var maxY = minY + members[0].height
-            for (m in members) {
-                minX = minOf(minX, m.left)
-                minY = minOf(minY, m.top)
-                maxX = maxOf(maxX, m.left + m.width)
-                maxY = maxOf(maxY, m.top + m.height)
+        val boxes = karaokeWindowBoxes()
+        val mainBox: IntArray?
+        val auxBox: IntArray?
+        if (boxes == null) {
+            // 旧口径：没有点歌窗的房型按可见素材窗包络出画面（店铺单屏等）
+            mainBox = envelopeOf(giftWindowMembers(mainRoot, appliedScenes))
+                ?: intArrayOf(0, 0, mainRoot.width, mainRoot.height)
+            auxBox = null
+        } else {
+            mainBox = boxes.firstOrNull { it.first === mainRoot }?.second
+            auxBox = auxRoot?.let { r -> boxes.firstOrNull { it.first === r }?.second }
+            if (mainBox == null && auxBox == null) {
+                // 点歌窗全部关着：MV 只出声
+                detachKaraokeLayerSafely()
+                detachKaraokeAuxLayerSafely()
+                return
             }
-            intArrayOf(minX, minY, (maxX - minX).coerceAtLeast(1), (maxY - minY).coerceAtLeast(1))
-        }) ?: intArrayOf(0, 0, root.width, root.height)
-        val container = karaoke.container?.takeIf { it.parent === root } ?: run {
-            detachKaraokeLayer()
-            // 挖洞按视图层级发生：比这层先画的素材窗在包络内被清空，比它后画的频闪/黑布/黑幕照常压在上面
-            // —— 与 restackFxLayers 的顺序天然对齐。媒体叠层位（media overlay）保证它盖过 PlayerView 这类默认底层的 SurfaceView。
-            val sv = SurfaceView(this).apply {
-                setZOrderMediaOverlay(true)
-                // 派对 MV 就是 1080p 片源：缓冲钉在片源分辨率，别按 4K 包络开三块大缓冲（台架内存只剩一百多 MB）
-                holder.setFixedSize(1920, 1080)
-                holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(h: SurfaceHolder) {
-                        karaoke.frameAt = SystemClock.elapsedRealtime()
-                        karaoke.frameSeen = false
-                        karaoke.healStep = 0
-                        val s = h.surface
-                        karaoke.videoSurface = s
-                        val p = karaoke.player ?: return
-                        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(s) }
-                    }
-
-                    override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
-
-                    override fun surfaceDestroyed(h: SurfaceHolder) {
-                        if (karaoke.videoSurface === h.surface) karaoke.videoSurface = null
-                        val p = karaoke.player ?: return
-                        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
-                    }
-                })
-            }
-            val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
-            c.addView(sv, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            root.addView(c, FrameLayout.LayoutParams(bbox[2], bbox[3]).apply {
-                leftMargin = bbox[0]
-                topMargin = bbox[1]
-                gravity = Gravity.TOP or Gravity.START
-            })
-            karaoke.container = c
-            karaoke.surfaceView = sv
-            c
         }
-        val params = container.layoutParams as FrameLayout.LayoutParams
-        if (params.leftMargin != bbox[0] || params.topMargin != bbox[1] ||
-            params.width != bbox[2] || params.height != bbox[3]
-        ) {
-            params.leftMargin = bbox[0]
-            params.topMargin = bbox[1]
-            params.width = bbox[2]
-            params.height = bbox[3]
-            container.layoutParams = params
+        if (mainBox != null) {
+            val container = karaoke.container?.takeIf { it.parent === mainRoot } ?: run {
+                detachKaraokeLayer()
+                // 挖洞按视图层级发生：比这层先画的素材窗在包络内被清空，比它后画的频闪/黑布/黑幕照常压在上面
+                // —— 与 restackFxLayers 的顺序天然对齐。媒体叠层位（media overlay）保证它盖过 PlayerView 这类默认底层的 SurfaceView。
+                val sv = newKaraokeSurfaceView(isAux = false)
+                val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
+                c.addView(sv, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                mainRoot.addView(c, FrameLayout.LayoutParams(mainBox[2], mainBox[3]).apply {
+                    leftMargin = mainBox[0]
+                    topMargin = mainBox[1]
+                    gravity = Gravity.TOP or Gravity.START
+                })
+                karaoke.container = c
+                karaoke.surfaceView = sv
+                c
+            }
+            applyLayerBox(container, mainBox)
+        } else {
+            detachKaraokeLayerSafely()
+        }
+        val auxRootNow = auxRoot
+        if (auxBox != null && auxRootNow != null) {
+            val container = karaoke.auxContainer?.takeIf { it.parent === auxRootNow } ?: run {
+                detachKaraokeAuxLayer()
+                val sv = newKaraokeSurfaceView(isAux = true)
+                val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
+                c.addView(sv, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                auxRootNow.addView(c, FrameLayout.LayoutParams(auxBox[2], auxBox[3]).apply {
+                    leftMargin = auxBox[0]
+                    topMargin = auxBox[1]
+                    gravity = Gravity.TOP or Gravity.START
+                })
+                karaoke.auxContainer = c
+                karaoke.auxSurfaceView = sv
+                c
+            }
+            applyLayerBox(container, auxBox)
+            karaokeHandler.post { syncKaraokeMirror() }
+        } else {
+            detachKaraokeAuxLayerSafely()
         }
         restackFxLayers()
+    }
+
+    /**
+     * MV 层落点：每块根上当前可见点歌窗（HDMI）的包络矩形。
+     * null = 房间压根没配点歌窗（回退旧口径）；空表 = 配了但全关（MV 只出声）。
+     */
+    private fun karaokeWindowBoxes(): List<Pair<FrameLayout, IntArray>>? {
+        var configured = false
+        val boxes = mutableListOf<Pair<FrameLayout, IntArray>>()
+        for (root in listOfNotNull(flSurface, auxRoot).distinct()) {
+            var minX = Int.MAX_VALUE
+            var minY = Int.MAX_VALUE
+            var maxX = Int.MIN_VALUE
+            var maxY = Int.MIN_VALUE
+            var found = false
+            for ((winId, view) in windowViews) {
+                if (view.parent !== root || !isHdmiWindow(winId)) continue
+                configured = true
+                if (view.visibility != View.VISIBLE) continue
+                val lp = view.layoutParams as? FrameLayout.LayoutParams ?: continue
+                if (lp.width <= 0 || lp.height <= 0) continue
+                found = true
+                minX = minOf(minX, lp.leftMargin)
+                minY = minOf(minY, lp.topMargin)
+                maxX = maxOf(maxX, lp.leftMargin + lp.width)
+                maxY = maxOf(maxY, lp.topMargin + lp.height)
+            }
+            if (found) {
+                boxes += root to intArrayOf(
+                    minX, minY, (maxX - minX).coerceAtLeast(1), (maxY - minY).coerceAtLeast(1))
+            }
+        }
+        return if (!configured) null else boxes
+    }
+
+    /** 一组素材窗矩形的包络（与礼物同口径）；空表返回 null */
+    private fun envelopeOf(members: List<ShareCanvasView.Member>): IntArray? {
+        if (members.isEmpty()) return null
+        var minX = members[0].left
+        var minY = members[0].top
+        var maxX = minX + members[0].width
+        var maxY = minY + members[0].height
+        for (m in members) {
+            minX = minOf(minX, m.left)
+            minY = minOf(minY, m.top)
+            maxX = maxOf(maxX, m.left + m.width)
+            maxY = maxOf(maxY, m.top + m.height)
+        }
+        return intArrayOf(minX, minY, (maxX - minX).coerceAtLeast(1), (maxY - minY).coerceAtLeast(1))
+    }
+
+    private fun applyLayerBox(container: FrameLayout, box: IntArray) {
+        val params = container.layoutParams as FrameLayout.LayoutParams
+        if (params.leftMargin == box[0] && params.topMargin == box[1] &&
+            params.width == box[2] && params.height == box[3]
+        ) return
+        params.leftMargin = box[0]
+        params.topMargin = box[1]
+        params.width = box[2]
+        params.height = box[3]
+        container.layoutParams = params
+    }
+
+    /** 主/副屏 MV 画布同一张皮：媒体叠层位 + 1080p 固定缓冲；副屏那路由镜像播放器喂画面 */
+    private fun newKaraokeSurfaceView(isAux: Boolean): SurfaceView = SurfaceView(this).apply {
+        setZOrderMediaOverlay(true)
+        // 派对 MV 就是 1080p 片源：缓冲钉在片源分辨率，别按 4K 包络开三块大缓冲（台架内存只剩一百多 MB）
+        holder.setFixedSize(1920, 1080)
+        holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) {
+                if (isAux) {
+                    karaoke.auxVideoSurface = h.surface
+                    karaokeHandler.post { syncKaraokeMirror() }
+                    return
+                }
+                karaoke.frameAt = SystemClock.elapsedRealtime()
+                karaoke.frameSeen = false
+                karaoke.healStep = 0
+                val s = h.surface
+                karaoke.videoSurface = s
+                val p = karaoke.player ?: return
+                karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(s) }
+            }
+
+            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+            override fun surfaceDestroyed(h: SurfaceHolder) {
+                if (isAux) {
+                    if (karaoke.auxVideoSurface === h.surface) karaoke.auxVideoSurface = null
+                    val m = karaoke.auxPlayer ?: return
+                    karaokeHandler.post { if (karaoke.auxPlayer === m) m.setVideoSurface(null) }
+                    return
+                }
+                if (karaoke.videoSurface === h.surface) karaoke.videoSurface = null
+                val p = karaoke.player ?: return
+                karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+            }
+        })
+    }
+
+    /**
+     * 副屏镜像对账（xvj-audio 线程）：与主路共用一份队列与播放头，画面各自解码、声音只在主路。
+     * 换歌/暂停/快进/切歌后由调用点主动对一次，平时 tick 每秒兜底，漂移超容忍值就拖回主路位置。
+     */
+    private fun syncKaraokeMirror() {
+        if (karaoke.auxSurfaceView == null) {
+            releaseKaraokeMirror()
+            return
+        }
+        val p = karaoke.player ?: return
+        if (p.mediaItemCount == 0) return
+        val m = karaoke.auxPlayer ?: buildExoPlayer().also { karaoke.auxPlayer = it }
+        m.repeatMode = p.repeatMode
+        val sameList = m.mediaItemCount == p.mediaItemCount && (0 until p.mediaItemCount).all { i ->
+            m.getMediaItemAt(i).localConfiguration?.uri == p.getMediaItemAt(i).localConfiguration?.uri
+        }
+        if (!sameList) {
+            val items = (0 until p.mediaItemCount).map { p.getMediaItemAt(it) }
+            m.setMediaItems(items, p.currentMediaItemIndex, p.currentPosition)
+            m.prepare()
+        } else if (m.currentMediaItemIndex != p.currentMediaItemIndex ||
+            kotlin.math.abs(m.currentPosition - p.currentPosition) > KARAOKE_MIRROR_DRIFT_MS
+        ) {
+            m.seekTo(p.currentMediaItemIndex, p.currentPosition)
+        }
+        m.playWhenReady = p.playWhenReady
+        val s = karaoke.auxVideoSurface?.takeIf { it.isValid }
+        if (s != null && karaoke.auxSurfaceBound !== s) {
+            m.setVideoSurface(s)
+            karaoke.auxSurfaceBound = s
+        }
+    }
+
+    private fun releaseKaraokeMirror() {
+        val m = karaoke.auxPlayer
+        karaoke.auxPlayer = null
+        karaoke.auxSurfaceBound = null
+        if (m != null) runCatching { m.setVideoSurface(null); m.release() }
     }
 
     /**
@@ -9807,6 +10063,35 @@ class MainActivity : AppCompatActivity() {
         karaoke.container = null
     }
 
+    /** 摘副屏镜像层（主线程）：与主层同一套「先松 Surface、等落地再摘视图」的次序 */
+    private fun detachKaraokeAuxLayerSafely() {
+        val m = karaoke.auxPlayer
+        val sv = karaoke.auxSurfaceView
+        if (m == null || sv == null) {
+            detachKaraokeAuxLayer()
+            return
+        }
+        karaokeHandler.post {
+            if (karaoke.auxPlayer === m) m.setVideoSurface(null)
+            karaokeHandler.post {
+                runOnUiThread {
+                    if (karaoke.auxSurfaceView === sv) detachKaraokeAuxLayer()
+                }
+            }
+        }
+    }
+
+    private fun detachKaraokeAuxLayer() {
+        karaoke.auxSurfaceView = null
+        karaoke.auxVideoSurface = null
+        karaoke.auxSurfaceBound = null
+        karaoke.auxContainer?.let { ((it.parent as? ViewGroup) ?: auxRoot)?.removeView(it) }
+        karaoke.auxContainer = null
+        val m = karaoke.auxPlayer
+        karaoke.auxPlayer = null
+        if (m != null) karaokeHandler.post { runCatching { m.setVideoSurface(null); m.release() } }
+    }
+
     /** PAD 点歌起播（主线程）：按 PAD 的队列序入队后全部播放器调用转 xvj-audio 线程落地，成功才回执 */
     private fun startSong(folderKey: String, folder: Int, filename: String, cmdId: String, wanted: List<String> = emptyList()) {
         if (exited) {
@@ -9827,6 +10112,8 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "CONFLICT")
             return
         }
+        // 点歌接管点歌窗：素材点播盖在点歌窗上的叠层先收（MTV 只认点歌窗这一层，别两路抢同一块矩形）
+        stopHdmiMaterialLayers("点歌接管点歌窗")
         karaoke.folderKey = folderKey
         karaoke.videoOn = isKaraokeVideo(queue[idx].name)
         karaoke.frameAt = SystemClock.elapsedRealtime()
@@ -9856,6 +10143,8 @@ class MainActivity : AppCompatActivity() {
             p.playWhenReady = true
             // 画布 Surface 可能先于/晚于这段起播落地（surfaceCreated 是异步的），两边都挂了同一块，谁先到都接得上
             karaoke.videoSurface?.takeIf { it.isValid }?.let { p.setVideoSurface(it) }
+            // 副屏镜像同样立刻就位（副屏点歌窗的 Surface 晚到时 surfaceCreated 还会再对一次）
+            syncKaraokeMirror()
             if (token != karaoke.token) {
                 // 起播途中收播已生效：就地放掉，不留 active 残账
                 runCatching { p.release() }
@@ -9987,6 +10276,8 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
             }
+            // 暂停/续播/切歌/快进/循环都带着副屏镜像一起走，别等 tick 那 1s
+            syncKaraokeMirror()
             logToFile("点歌控制：$op${if (op == "volume" || op == "seek" || op == "loop") " $value" else ""}", "INFO", "PLAYBACK", "SONG")
             publishAck(cmdId, true)
         }
@@ -10008,6 +10299,7 @@ class MainActivity : AppCompatActivity() {
         karaoke.reviveCount = 0
         karaoke.reviveAt = 0L
         detachKaraokeLayer()
+        detachKaraokeAuxLayer()
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         karaokeTick = null
         val p = karaoke.player
