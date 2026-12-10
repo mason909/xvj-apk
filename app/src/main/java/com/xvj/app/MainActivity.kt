@@ -9092,27 +9092,40 @@ class MainActivity : AppCompatActivity() {
     /**
      * 派对开歌切背景素材（2026-12-10 老板定调）：PAD 点歌起播成功那一刻，按房间映射
      * （config.party_scene_folders：31~35 → 1~30）把素材窗切到该板块配的素材夹。
-     * 点歌继续播，只换背景；没配映射 = 什么都不做。落点口径同素材点播：
-     * 每块屏先找该格素材窗，没有再落通用素材窗；试播进行中跳过（试播=最高权限）。
+     * 点歌继续播，只换背景；没配映射 = 什么都不做。试播进行中跳过（试播=最高权限）。
+     * 目标格按【每扇窗自己所属的幕】换算（A 窗→Axx、B 窗→Bxx）：两幕的窗口在同屏同时存在
+     * （content 各自 SCENE_A/SCENE_B），一律用 A 前缀会把第一幕的素材塞进第二幕的窗口
+     * （2026-12-10 现场复现）。幕认不出的窗（HDMI/纯色/配置还没落上）不动 —— 与试播接管同口径。
      */
     private fun applyPartySceneMaterials(songFolder: Int) {
         val mapped = partySceneFolders[songFolder] ?: return
         if (exited) return
-        val mappedKey = sceneFolderKey("A", mapped)
         if (previews.isNotEmpty()) {
-            logToFile("派对背景素材：试播进行中，跳过切换（曲库 $songFolder → $mappedKey）",
+            logToFile("派对背景素材：试播进行中，跳过切换（曲库 $songFolder）",
                 "WARN", "PLAYBACK", "MATERIAL")
             return
         }
         val roots = listOfNotNull(flSurface, auxRoot).distinct()
-        val picks = roots.mapNotNull { root -> materialWindowOn(mappedKey, root) ?: anyPlayerWindowOn(root) }
+        // 每块屏挑一扇能认出幕的素材窗：已在目标格上的优先（不动画面），否则取第一扇
+        val picks = roots.mapNotNull { root ->
+            val windows = videoSurfaces.keys
+                .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) }
+                .sorted()
+            val onTarget = windows.firstOrNull { winId ->
+                val scene = sceneOfWindow(winId) ?: return@firstOrNull false
+                videoSurfaces[winId]?.folderKey == sceneFolderKey(scene, mapped)
+            }
+            val winId = onTarget ?: windows.firstOrNull { sceneOfWindow(it) != null } ?: return@mapNotNull null
+            val scene = sceneOfWindow(winId) ?: return@mapNotNull null
+            winId to sceneFolderKey(scene, mapped)
+        }
         if (picks.isEmpty()) {
-            logToFile("派对背景素材：没有可播的素材窗（曲库 $songFolder → $mappedKey）",
+            logToFile("派对背景素材：没有可播的素材窗（曲库 $songFolder → $mapped）",
                 "WARN", "PLAYBACK", "MATERIAL")
             return
         }
-        picks.forEach { playFolderInWindow(it, mappedKey) }
-        logToFile("派对背景素材：曲库 $songFolder → $mappedKey（${picks.size} 块屏），点歌继续",
+        picks.forEach { (winId, key) -> playFolderInWindow(winId, key) }
+        logToFile("派对背景素材：曲库 $songFolder → ${picks.joinToString("、") { it.second }}（${picks.size} 块屏），点歌继续",
             "INFO", "PLAYBACK", "MATERIAL")
     }
 
