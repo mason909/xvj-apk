@@ -803,6 +803,8 @@ class MainActivity : AppCompatActivity() {
          * 不挡的话一次按键会连跳两支；超出窗口的重复才按用户定的语义"播下一支"处理。
          */
         private const val WALLPANEL_REPEAT_DEBOUNCE_MS = 300L
+        /** 发码 / 发码2 两帧之间的线间静默（1200 8N1 下 40ms 足够中控分帧） */
+        private const val EMIT_GAP_MS = 40L
         /** DMX512 调格通道：写死第 1 路（下标 0），值 N 就调文件夹 NN；其余 19 路只存不认 */
         private const val DMX_FOLDER_CHANNEL = 0
         /** 通道值 1:1 对应文件夹 01~35，值域外的 36~255 没有格子可落 */
@@ -1861,7 +1863,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * PAD 切素材/点歌时代墙板发码：把该格的「发码」指纹原样写回 485，给中控换灯光场景。
+     * PAD 切素材/点歌时代墙板发码：把该格的「发码」「发码2」指纹按顺序写回 485，给中控换灯光场景。
      * 只挂在 PAD 主动切格的入口上（素材点播 / 试播 / 派对点歌）；墙板帧本身不原样转发，
      * 避免中控在同一条线上听见自己链路的码而重复触发。folderKey 形如 "A01"/"B31"，
      * 发码表按裸格名 "01" 存（与学习表同一个格子尺，派对五夹 31~35 同样有效）。
@@ -1869,17 +1871,28 @@ class MainActivity : AppCompatActivity() {
     private fun emitWallPanelCode(folderKey: String, origin: String) {
         val fid = folderKey.trim().replace(Regex("^[AB](?=\\d{2}$)"), "")
         if (!WallPanelHex.isFolderCell(fid)) return
-        val hex = wallPanelBindings.emitFor(fid) ?: return
-        val bytes = WallPanelHex.parse(hex) ?: return
+        val first = wallPanelBindings.emitFor(fid)
+        val second = wallPanelBindings.emit2For(fid)
+        if (first == null && second == null) return
         val link = wallPanelLink
         if (link == null) {
             logToFile("发码 $origin → 格 $fid 未发出：墙板串口总闸关着", "WARN", "WALLPANEL", "EMIT")
             return
         }
+        sendEmit(link, fid, "发码", first, origin)
+        if (second != null) {
+            // 两帧之间留线间静默：中控按帧收，不赌停止位后紧贴下一帧也能分清
+            statusHandler.postDelayed({ sendEmit(link, fid, "发码2", second, origin) }, EMIT_GAP_MS)
+        }
+    }
+
+    private fun sendEmit(link: WallPanelLink, fid: String, label: String, hex: String?, origin: String) {
+        val frameHex = hex ?: return
+        val bytes = WallPanelHex.parse(frameHex) ?: return
         if (link.send(bytes)) {
-            logToFile("发码 $origin → 格 $fid：$hex（${bytes.size} 字节）", "INFO", "WALLPANEL", "EMIT")
+            logToFile("$label $origin → 格 $fid：$frameHex（${bytes.size} 字节）", "INFO", "WALLPANEL", "EMIT")
         } else {
-            logToFile("发码 $origin → 格 $fid 未发出：墙板串口未开", "WARN", "WALLPANEL", "EMIT")
+            logToFile("$label $origin → 格 $fid 未发出：墙板串口未开", "WARN", "WALLPANEL", "EMIT")
         }
     }
 

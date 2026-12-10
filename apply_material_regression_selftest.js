@@ -107,15 +107,20 @@ test('发码只挂在 PAD 主动切格的三处入口（素材点播 + 试播 + 
   assert.doesNotMatch(handle, /emitWallPanelCode/, '收到墙板帧不原样回发（避免中控听见自己链路的码）');
 });
 
-test('发码：没录发码的格静默跳过；录了才查链路，没口/总闸关都留 WARN', () => {
+test('发码：没录发码/发码2的格静默跳过；有口才发，先发码后发码2', () => {
   const emit = methodBody('emitWallPanelCode');
-  assert.ok(emit.indexOf('val hex = wallPanelBindings.emitFor(fid) ?: return') < emit.indexOf('val link = wallPanelLink'),
-    '没录发码的格不该打链路日志');
+  assert.ok(emit.indexOf('val second = wallPanelBindings.emit2For(fid)') < emit.indexOf('val link = wallPanelLink'),
+    '两条码先查表，没录就不该打链路日志');
+  assert.match(emit, /if \(first == null && second == null\) return/);
   assert.match(emit, /if \(link == null\) \{\s+logToFile\("发码 \$origin → 格 \$fid 未发出：墙板串口总闸关着"/);
   assert.match(emit, /if \(!WallPanelHex\.isFolderCell\(fid\)\) return/);
-  assert.match(emit, /val bytes = WallPanelHex\.parse\(hex\) \?: return/);
-  assert.match(emit, /if \(link\.send\(bytes\)\)/);
-  assert.match(emit, /未发出：墙板串口未开/);
+  assert.match(emit, /sendEmit\(link, fid, "发码", first, origin\)/);
+  assert.match(emit, /statusHandler\.postDelayed\(\{ sendEmit\(link, fid, "发码2", second, origin\) \}, EMIT_GAP_MS\)/);
+  const send = methodBody('sendEmit');
+  assert.match(send, /val bytes = WallPanelHex\.parse\(frameHex\) \?: return/);
+  assert.match(send, /if \(link\.send\(bytes\)\)/);
+  assert.match(send, /未发出：墙板串口未开/);
+  assert.match(source, /private const val EMIT_GAP_MS = 40L/);
 });
 
 test('点播把落点账落到素材那一格，共享组成员跟着基准', () => {

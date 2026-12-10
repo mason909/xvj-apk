@@ -212,14 +212,15 @@ test('墙板链路具备半双工写通道：单写线程 + 静默等待 + Os.wr
   assert.match(wallSource, /private fun txMsOf\(bytes: Int\): Long/);
 });
 
-test('发码表/指纹：帧形状下限 1 字节，emit 只进格→码表', () => {
+test('发码表/指纹：帧形状下限 1 字节，emit/emit2 只进两张格→码表', () => {
   const framesSource = fs.readFileSync(path.join(serialDir, 'WallPanelFrames.kt'), 'utf8');
   assert.match(framesSource, /hex\.length in 2\.\.\(WallPanelParser\.MAX_FRAME \* 2\)/);
   assert.match(framesSource, /fun parse\(hex: String\): ByteArray\?/);
   assert.match(framesSource, /\(Character\.digit\(hex\[i \* 2\], 16\) shl 4\) or Character\.digit\(hex\[i \* 2 \+ 1\], 16\)/);
-  assert.match(framesSource, /private val byFrame: Map<String, PanelAction>,\s+private val emitByFolder: Map<String, String>/);
+  assert.match(framesSource, /private val byFrame: Map<String, PanelAction>,\s+private val emitByFolder: Map<String, String>,\s+private val emit2ByFolder: Map<String, String>/);
   assert.match(framesSource, /fun emitFor\(folder: String\): String\? = emitByFolder\[folder\]/);
-  assert.match(framesSource, /if \(r\.optString\("source"\)\.trim\(\) == SOURCE_EMIT\) \{\s+emits\[fid\] = hex\s+\} else \{\s+table\[hex\] = PanelAction\.Folder\(fid\)/);
+  assert.match(framesSource, /fun emit2For\(folder: String\): String\? = emit2ByFolder\[folder\]/);
+  assert.match(framesSource, /SOURCE_EMIT -> emits\[fid\] = hex\s+SOURCE_EMIT2 -> emits2\[fid\] = hex\s+else -> table\[hex\] = PanelAction\.Folder\(fid\)/);
 });
 
 console.log(`serial regression selftest: ${checks} checks passed`);
