@@ -339,6 +339,8 @@ class MainActivity : AppCompatActivity() {
      * 视频（VIDEO_EXTS）才挂 MV 层出画面。只有点歌链（songFilesOf/syncExtsOf）用得上，墙板/DMX/素材窗仍只看视频。
      */
     private val AUDIO_EXTS = setOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus")
+    /** 派对背景素材映射的素材夹上界（与服务端 PARTY_MATERIAL_MAX 同源：31~35 是曲库自己，不能再当背景） */
+    private val PARTY_MATERIAL_MAX = 30
     /** 兜底窗口 ID：scenes 里两幕都没有任何窗口时，applySceneConfigs 自动建这一个整屏（基准尺寸）SCENE_A 窗口*/
     private val DEFAULT_WINDOW_ID = "win_1"
     /** 窗口容器 FrameLayout（根视图）*/
@@ -569,6 +571,12 @@ class MainActivity : AppCompatActivity() {
     private var logoJson: JSONObject? = null
     /** LOGO 文件正在后台下载：期间不重复排任务，落地后由下载线程回头刷一层 */
     @Volatile private var logoDownloading = false
+
+    // ========== 派对背景素材（config.party_scene_folders）==========
+    // 曲库板块 31~35 → 背景素材夹 1~30。PAD 点歌起播那一刻把素材窗切到该夹（点歌继续，只换背景）。
+    // 不进 rev，和墙板同款轻量下发（set_party_scene_folders）；prefs 是冷启动/离线的缓存。
+    /** 空表 = 不配，点歌起播不切背景 */
+    private var partySceneFolders: Map<Int, Int> = emptyMap()
 
     // ========== LOGO 设置辅助网格（config.logo_grid）==========
     // 管理台打开「LOGO设置」时每扇素材窗里各垫一块等像素方格，帮人肉眼判断 LOGO 在这扇窗里是否被拉变形。
@@ -1284,6 +1292,19 @@ class MainActivity : AppCompatActivity() {
         logoJson = normalizeLogo(prefs.getString("logo_json", null)?.let {
             try { JSONObject(it) } catch (e: Exception) { null }
         })
+
+        // 派对背景素材映射冷启动回读（离线也能按上次配置切背景；脏缓存当没配）
+        partySceneFolders = (prefs.getString("party_scene_folders_json", null)?.let {
+            try { JSONObject(it) } catch (e: Exception) { null }
+        })?.let { o ->
+            val m = LinkedHashMap<Int, Int>()
+            for (k in o.keys()) {
+                val scene = k.toIntOrNull() ?: continue
+                val v = o.optInt(k, 0)
+                if (scene in 31..35 && v in 1..PARTY_MATERIAL_MAX) m[scene] = v
+            }
+            m
+        } ?: emptyMap()
 
         Log.d(TAG, "Device ID: $deviceId")
 
@@ -2057,6 +2078,35 @@ class MainActivity : AppCompatActivity() {
         designH = nh
         prefs.edit().putInt("output_w", nw).putInt("output_h", nh).apply()
         logToFile("输出基准: ${nw}×${nh}", "INFO", "WINDOW", "CONFIG")
+    }
+
+    /**
+     * config.party_scene_folders 的唯一写入口（auth_result / sync_room_materials 载荷、set_party_scene_folders）。
+     * 没带这个键 = 保持原样（update_windows 不带）；带了但为空/脏 = 当没配。口径与服务端
+     * normalizePartySceneFolders 一致：只认 31~35 → 1~30，其它丢弃。
+     */
+    private fun applyPartySceneFoldersField(payload: JSONObject) {
+        if (!payload.has("party_scene_folders")) return
+        val raw = payload.optJSONObject("party_scene_folders")
+        val next = LinkedHashMap<Int, Int>()
+        if (raw != null) {
+            for (k in raw.keys()) {
+                val scene = k.toIntOrNull() ?: continue
+                if (scene !in 31..35) continue
+                val v = raw.optInt(k, 0)
+                if (v in 1..PARTY_MATERIAL_MAX) next[scene] = v
+            }
+        }
+        if (next == partySceneFolders) return
+        partySceneFolders = next
+        val json = JSONObject().apply { next.forEach { (k, v) -> put(k.toString(), v) } }
+        prefs.edit().putString("party_scene_folders_json", json.toString()).apply()
+        if (next.isEmpty()) {
+            logToFile("派对背景素材：未配置（点歌不切背景）", "INFO", "PLAYBACK", "CONFIG")
+        } else {
+            logToFile("派对背景素材：" + next.entries.joinToString("、") { "${it.key}→${String.format("%02d", it.value)}" },
+                "INFO", "PLAYBACK", "CONFIG")
+        }
     }
 
     // 【A-17】 LOGO 叠加层（config.logo）
@@ -3368,6 +3418,8 @@ class MainActivity : AppCompatActivity() {
                             // LOGO 配置也要先于 applySceneConfigs：建窗收尾会按它刷一层 LOGO 层，
                             // 晚一步落账就会先按旧 LOGO 出一帧、等下一份载荷才纠正（见 refreshLogoLayer）。
                             applyLogoField(resp)
+                            // 派对背景素材映射：只落内存 + prefs，点歌起播时才用得上（auth_result 也带，掉了轻枪靠重连自愈）
+                            applyPartySceneFoldersField(resp)
                             if (resp.has("wallpanel_enabled")) {
                                 applyWallPanelEnabled(resp.optBoolean("wallpanel_enabled", false))
                             }
@@ -3795,6 +3847,8 @@ class MainActivity : AppCompatActivity() {
                     applyOutputField(cmd)
                     // LOGO 与输出基准同口径：先落配置，下面 applySceneConfigs 收尾才会按新 LOGO 刷层
                     applyLogoField(cmd)
+                    // 派对背景素材映射同理：重载荷恒带（没配 = {}），只落内存 + prefs
+                    applyPartySceneFoldersField(cmd)
                     if (cmd.has("wallpanel_enabled")) {
                         applyWallPanelEnabled(cmd.optBoolean("wallpanel_enabled", false))
                     }
@@ -3940,6 +3994,11 @@ class MainActivity : AppCompatActivity() {
                         Log.d(TAG, "set_dmx: enabled=$enabled")
                         logToFile("DMX 开关变更: enabled=$enabled 串口=${dmxPath()} 波特率=${dmxBaud()}", "INFO", "DMX", "CONFIG")
                     }
+                }
+                "set_party_scene_folders" -> {
+                    // 派对板块→背景素材夹（云端漏斗：只改映射时补这一枪）。同 set_wallpanel：临时值，
+                    // 房间 config.party_scene_folders 才是真相，下一次载荷按它覆盖。
+                    applyPartySceneFoldersField(cmd)
                 }
                 "set_window_names" -> {
                     // 窗口名浮层的手动开关（管理台打开/关掉「窗口配置」时由云端漏斗补一枪）。
@@ -9031,6 +9090,33 @@ class MainActivity : AppCompatActivity() {
     private fun rootOfWinView(winId: String): ViewGroup? = windowViews[winId]?.parent as? ViewGroup
 
     /**
+     * 派对开歌切背景素材（2026-12-10 老板定调）：PAD 点歌起播成功那一刻，按房间映射
+     * （config.party_scene_folders：31~35 → 1~30）把素材窗切到该板块配的素材夹。
+     * 点歌继续播，只换背景；没配映射 = 什么都不做。落点口径同素材点播：
+     * 每块屏先找该格素材窗，没有再落通用素材窗；试播进行中跳过（试播=最高权限）。
+     */
+    private fun applyPartySceneMaterials(songFolder: Int) {
+        val mapped = partySceneFolders[songFolder] ?: return
+        if (exited) return
+        val mappedKey = sceneFolderKey("A", mapped)
+        if (previews.isNotEmpty()) {
+            logToFile("派对背景素材：试播进行中，跳过切换（曲库 $songFolder → $mappedKey）",
+                "WARN", "PLAYBACK", "MATERIAL")
+            return
+        }
+        val roots = listOfNotNull(flSurface, auxRoot).distinct()
+        val picks = roots.mapNotNull { root -> materialWindowOn(mappedKey, root) ?: anyPlayerWindowOn(root) }
+        if (picks.isEmpty()) {
+            logToFile("派对背景素材：没有可播的素材窗（曲库 $songFolder → $mappedKey）",
+                "WARN", "PLAYBACK", "MATERIAL")
+            return
+        }
+        picks.forEach { playFolderInWindow(it, mappedKey) }
+        logToFile("派对背景素材：曲库 $songFolder → $mappedKey（${picks.size} 块屏），点歌继续",
+            "INFO", "PLAYBACK", "MATERIAL")
+    }
+
+    /**
      * PAD 素材点播：每个素材目录在每块屏上各有一路解码（共享组取基准那一路），换成的单只素材。
      * target=all 时主副屏都切；main/second 只给旧版 PAD 用。
      * 只换 playlist，不开第二路解码；落点账记到点播那一格，切格/重建/墙板照常按 config 恢复成本格轮播。
@@ -9751,6 +9837,8 @@ class MainActivity : AppCompatActivity() {
                 "INFO", "PLAYBACK", "SONG")
             // 派对五夹点歌同样代墙板发码：PAD 点哪个夹的歌，中控就把灯光切到那个夹对应场景
             emitWallPanelCode(folderKey, "点歌")
+            // 起播成功才切背景素材（老板口径：只在开始放歌时切、歌继续播）；落点在主线程
+            mqttHandler.post { applyPartySceneMaterials(folder) }
             publishAck(cmdId, true)
             // 起播这一刻 active 才置真，监听器里的换歌心跳会被闸门挡掉；这里补一发，快照立刻带上新歌
             statusHandler.post { sendStatus("online") }
