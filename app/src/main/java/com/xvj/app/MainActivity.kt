@@ -9495,26 +9495,44 @@ class MainActivity : AppCompatActivity() {
      * 点歌窗是 HDMI 采集窗，没有素材播放器，另盖一层静音叠层把同一只素材播上去，位置按窗口配置的矩形。
      * 只盖开着的点歌窗：关着的窗那块地方本来就是素材窗在出同一只片，再盖一层只是白烧一只解码器
      * （2026-12-10 现场就是被这几只多余解码器顶到 lmkd 连环杀、App 闪退），还会和素材窗差半拍露一道缝。
+     * 连点换片走同层换源（setMediaItems），不拆不建：2026-12-10 晚老板连切 DJ 素材
+     * 「越切越卡、最终回执超时」，就是每切一次整层拆建一轮解码器/TextureView 拖死主线程。
      * 收播/墙板切格/整屏重建时整层拆掉（stopHdmiMaterialLayers）。
      */
     private fun startHdmiMaterialLayers(file: File, folderKey: String, filename: String) {
-        // 同一只片已经在盖：素材窗刚被换片重头播，叠层跟着回 0，不为重复点播重开一遍解码器
-        if (hdmiMaterialLayers.isNotEmpty() &&
-            hdmiMaterialLayers.values.all { it.file.absolutePath == file.absolutePath }
-        ) {
-            for (layer in hdmiMaterialLayers.values) layer.player.seekTo(0)
-            ensureHdmiMaterialSyncTick()
-            logToFile("素材点播：$folderKey/$filename 点歌窗叠层复用（回 0 起播）", "INFO", "PLAYBACK", "MATERIAL")
-            return
+        val targets = windowViews.filter { (winId, view) ->
+            isHdmiWindow(winId) &&
+                view.visibility == View.VISIBLE &&
+                (view.layoutParams as? FrameLayout.LayoutParams)?.let { it.width > 0 && it.height > 0 } == true
         }
-        // 先整层拆旧再建新：逐扇换会让新旧播放器同时活着，3 扇窗那一瞬就是 6 只解码器，内存尖峰顶穿 lmkd
-        stopHdmiMaterialLayers("换素材")
-        for ((winId, view) in windowViews) {
-            if (!isHdmiWindow(winId)) continue
-            if (view.visibility != View.VISIBLE) continue
+        // 关掉/拆掉的点歌窗先把那层收掉；开着的窗尽量复用，账上永远只有当前数量的解码器
+        var removed = 0
+        for (winId in hdmiMaterialLayers.keys.toList()) {
+            if (!targets.containsKey(winId)) {
+                releaseHdmiLayer(winId)
+                removed++
+            }
+        }
+        var switched = 0
+        var added = 0
+        for ((winId, view) in targets) {
+            val layer = hdmiMaterialLayers[winId]
+            if (layer != null) {
+                if (layer.file.absolutePath == file.absolutePath) {
+                    layer.player.seekTo(0)
+                } else {
+                    layer.player.repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
+                    layer.player.setPlaybackSpeed(fxSpeedRate)
+                    layer.player.setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
+                    layer.player.prepare()
+                    layer.player.playWhenReady = true
+                    hdmiMaterialLayers[winId] = HdmiMaterialLayer(layer.container, layer.player, file)
+                    switched++
+                }
+                continue
+            }
             val root = view.parent as? FrameLayout ?: continue
             val lp = view.layoutParams as? FrameLayout.LayoutParams ?: continue
-            if (lp.width <= 0 || lp.height <= 0) continue
             val tv = TextureView(this)
             val container = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
             container.addView(tv, FrameLayout.LayoutParams(
@@ -9534,6 +9552,7 @@ class MainActivity : AppCompatActivity() {
                 playWhenReady = true
             }
             hdmiMaterialLayers[winId] = HdmiMaterialLayer(container, player, file)
+            added++
             logToFile("素材点播：$folderKey/$filename → 点歌窗 $winId（${if (root === flSurface) "主屏" else "副屏"}）",
                 "INFO", "PLAYBACK", "MATERIAL")
         }
@@ -9546,6 +9565,19 @@ class MainActivity : AppCompatActivity() {
         applyFxTransforms()
         restackFxLayers()
         ensureHdmiMaterialSyncTick()
+        if (switched == 0 && added == 0 && removed == 0) {
+            logToFile("素材点播：$folderKey/$filename 点歌窗叠层复用（回 0 起播）", "INFO", "PLAYBACK", "MATERIAL")
+        } else {
+            logToFile("素材点播：$folderKey/$filename → 点歌窗叠层换源 $switched / 新增 $added / 收 $removed（共 ${hdmiMaterialLayers.size} 扇）",
+                "INFO", "PLAYBACK", "MATERIAL")
+        }
+    }
+
+    private fun releaseHdmiLayer(winId: String) {
+        val layer = hdmiMaterialLayers.remove(winId) ?: return
+        // 先让播放器松开 Surface 再摘视图（与 MV 层同理，反着来渲染器当场报 FAILED_RUNTIME_CHECK）
+        runCatching { layer.player.setVideoSurface(null); layer.player.release() }
+        (layer.container.parent as? ViewGroup)?.removeView(layer.container)
     }
 
     /**
@@ -9580,13 +9612,8 @@ class MainActivity : AppCompatActivity() {
         hdmiMaterialSyncTick?.let { mqttHandler.removeCallbacks(it) }
         hdmiMaterialSyncTick = null
         if (hdmiMaterialLayers.isEmpty()) return
-        for (layer in hdmiMaterialLayers.values) {
-            // 先让播放器松开 Surface 再摘视图（与 MV 层同理，反着来渲染器当场报 FAILED_RUNTIME_CHECK）
-            runCatching { layer.player.setVideoSurface(null); layer.player.release() }
-            (layer.container.parent as? ViewGroup)?.removeView(layer.container)
-        }
         val n = hdmiMaterialLayers.size
-        hdmiMaterialLayers.clear()
+        for (winId in hdmiMaterialLayers.keys.toList()) releaseHdmiLayer(winId)
         logToFile("素材点播：点歌窗叠层收回（$n 扇，$reason）", "INFO", "PLAYBACK", "MATERIAL")
         restackFxLayers()
     }

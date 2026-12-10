@@ -105,12 +105,14 @@ test('素材点播同时盖点歌窗：只盖开着的窗，TextureView 承载�
   assert.match(source, /stopHdmiMaterialLayers\("点歌接管点歌窗"\)/);
   assert.match(source, /stopHdmiMaterialLayers\("整屏重建"\)/);
   const layers = methodBody('startHdmiMaterialLayers');
-  assert.match(layers, /if \(!isHdmiWindow\(winId\)\) continue/);
-  assert.match(layers, /if \(view\.visibility != View\.VISIBLE\) continue/, '关着的点歌窗不盖（那块地方素材窗已经在出同一只片）');
+  assert.match(layers, /isHdmiWindow\(winId\)/);
+  assert.match(layers, /view\.visibility == View\.VISIBLE/, '关着的点歌窗不盖（那块地方素材窗已经在出同一只片）');
   assert.match(layers, /setVideoTextureView\(tv\)/, 'TextureView 才吃 RenderEffect，五色/黑白染得上');
-  assert.match(layers, /stopHdmiMaterialLayers\("换素材"\)/, '先整层拆旧再建新，避免 6 只解码器同时活着');
+  assert.match(layers, /releaseHdmiLayer\(winId\)/, '关掉的点歌窗才收叠层');
+  assert.match(layers, /layer\.player\.setMediaItems\(listOf\(MediaItem\.fromUri\(Uri\.fromFile\(file\)\)\)\)/, '连点换片走同层换源，不拆不建');
+  assert.ok(layers.indexOf('layer.player.setMediaItems(') < layers.indexOf('buildExoPlayer('), '复用在前，新建在后——账上永远只有当前数量的解码器');
   assert.match(layers, /ensureHdmiMaterialSyncTick\(\)/);
-  assert.match(layers, /all \{ it\.file\.absolutePath == file\.absolutePath \}/, '同一只片复用叠层，不重开解码器');
+  assert.match(layers, /layer\.file\.absolutePath == file\.absolutePath/, '同一只片回 0 复用叠层');
   assert.match(layers, /applyFxTransforms\(\)/, '叠层后加要把当前旋转/缩放补上');
   const tick = methodBody('ensureHdmiMaterialSyncTick');
   assert.match(tick, /seekTo\(refPos\)/, '漂移超容忍值要拖回素材窗播放头');

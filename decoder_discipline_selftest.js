@@ -35,7 +35,7 @@ const reviewed = {
   playWelcomeVideo: '建新前先 releasePlayer + releaseAllWindows',
   createShareGroup: '整屏重建路径先释放全部窗/组播放器（destroyShareGroups）',
   createVideoWindowView: '整屏重建路径先释放全部窗播放器；原地刷新不重建',
-  startHdmiMaterialLayers: '同一只片复用叠层，换片先整层拆旧再建新',
+  startHdmiMaterialLayers: '同层换源复用（连点不开新解码器），关窗才 releaseHdmiLayer',
   startGiftOn: '同根同层复用解码器（cachedPlayer 快路），停止走 stopGiftOn 释放',
   syncKaraokeMirror: 'auxPlayer ?: buildExoPlayer()，收播 releaseKaraokeMirror 释放',
   startSong: 'karaoke.player ?: buildExoPlayer(withAudio=true)，收播在 xvj-audio 线程释放',
@@ -54,7 +54,7 @@ test('每一处 buildExoPlayer 调用都在已审白名单里（新增调用点�
     `未审计的解码器创建点：\n${JSON.stringify(callSites, null, 1)}`);
 });
 
-test('点歌窗叠层：只建给可见窗；同片复用在前，先拆后建，任何时刻不并存两层', () => {
+test('点歌窗叠层：只盖可见窗；同片回 0、换片同层换源，连点不建新解码器', () => {
   const start = source.indexOf('private fun startHdmiMaterialLayers(');
   const bodyStart = source.indexOf('{', start);
   let depth = 0;
@@ -64,21 +64,27 @@ test('点歌窗叠层：只建给可见窗；同片复用在前，先拆后建�
     if (source[i] === '}' && --depth === 0) { end = i; break; }
   }
   const body = source.slice(bodyStart, end);
-  const reuseAt = body.indexOf('all { it.file.absolutePath == file.absolutePath }');
-  const teardownAt = body.indexOf('stopHdmiMaterialLayers("换素材")');
+  const reuseAt = body.indexOf('layer.file.absolutePath == file.absolutePath');
+  const switchAt = body.indexOf('layer.player.setMediaItems(');
   const createAt = body.indexOf('buildExoPlayer(');
-  assert.ok(reuseAt >= 0 && reuseAt < createAt, '同片必须先走复用快路，不重开解码器');
-  assert.ok(teardownAt >= 0 && teardownAt < createAt, '换片必须先整层拆旧再建新，避免新旧解码器同活');
-  assert.match(body, /if \(view\.visibility != View\.VISIBLE\) continue/,
+  assert.ok(reuseAt >= 0 && reuseAt < createAt, '同片先回 0 复用，不重开解码器');
+  assert.ok(switchAt >= 0 && switchAt < createAt, '换片走同层换源，必须在建新之前——连点不许翻倍建解码器');
+  assert.match(body, /view\.visibility == View\.VISIBLE/,
     '关着的点歌窗不建叠层（那块地方素材窗已在出同一只片）');
+  assert.ok(body.indexOf('stopHdmiMaterialLayers("换素材")') < 0,
+    '换素材不许整层拆旧（连点越切越卡、回执超时的根因）');
 });
 
-test('点歌窗叠层：建第二扇前旧实例已全部释放（账清空后才进建窗循环）', () => {
+test('点歌窗叠层：关掉的窗走 releaseHdmiLayer，账上永远只有当前数量', () => {
   const start = source.indexOf('private fun startHdmiMaterialLayers(');
   const body = source.slice(start, source.indexOf('private fun ensureHdmiMaterialSyncTick', start));
-  assert.ok(body.indexOf('hdmiMaterialLayers.remove(winId)') < 0, '逐窗换旧实例的写法已废弃');
-  assert.ok(body.indexOf('stopHdmiMaterialLayers("换素材")') < body.indexOf('for ((winId, view) in windowViews)'),
-    '拆旧必须在建新循环之前，循环里不再释放');
+  assert.match(body, /if \(!targets\.containsKey\(winId\)\) \{[\s\S]*?releaseHdmiLayer\(winId\)/,
+    '不在 targets 里的窗必须收掉叠层');
+  assert.match(source, /private fun releaseHdmiLayer\(winId: String\) \{[\s\S]*?hdmiMaterialLayers\.remove\(winId\)/,
+    '释放逻辑集中在 releaseHdmiLayer');
+  const stopStart = source.indexOf('private fun stopHdmiMaterialLayers(');
+  const stop = source.slice(stopStart, source.indexOf('private fun ensureHdmiMaterialSyncTick', stopStart));
+  assert.match(stop, /releaseHdmiLayer\(winId\)/, '整体收叠层必须走同一个释放口');
 });
 
 test('礼物层保留复用快路：同层换片只换源，不另建解码器', () => {
