@@ -77,6 +77,12 @@ test('队列序：优先按 PAD 传来的顺序（屏上即文件名升序），
   assert.match(main, /private val AUDIO_EXTS = setOf\("mp3", "m4a", "aac", "wav", "flac", "ogg", "opus"\)/);
 });
 
+test('派对点歌起播成功后同样代墙板发码（31~35 五夹任何一首），拒绝分支不发', () => {
+  assert.match(startSong, /点歌起播：[\s\S]*emitWallPanelCode\(folderKey, "点歌"\)[\s\S]*publishAck\(cmdId, true\)/);
+  const reject = startSong.slice(0, startSong.indexOf('karaoke.folderKey = folderKey'));
+  assert.doesNotMatch(reject, /emitWallPanelCode/);
+});
+
 test('有声播放器只在 xvj-audio 线程被碰：全项目唯一的 withAudio=true 建在 karaokeHandler.post 里', () => {
   assert.equal((main.match(/buildExoPlayer\(withAudio = true\)/g) || []).length, 1);
   assert.match(startSong, /karaokeHandler\.post \{[\s\S]*buildExoPlayer\(withAudio = true\)/);

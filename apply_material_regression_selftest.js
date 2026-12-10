@@ -96,10 +96,10 @@ test('all 与旧口径落地后都先同步该夹点歌窗配置、代发灯光�
   assert.doesNotMatch(method, /val fallback = roots\.firstNotNullOfOrNull/);
 });
 
-test('发码只挂在 PAD 主动切格的两处入口（素材点播 + 试播），墙板帧不转发', () => {
+test('发码只挂在 PAD 主动切格的三处入口（素材点播 + 试播 + 派对点歌），墙板帧不转发', () => {
   const calls = source.match(/emitWallPanelCode\([^)]*"[^"]*"\)/g) || [];
   assert.deepEqual(calls.slice().sort(), ['emitWallPanelCode(folderId, "试播")', 'emitWallPanelCode(folderKey, "素材点播")',
-    'emitWallPanelCode(folderKey, "素材点播")'].sort());
+    'emitWallPanelCode(folderKey, "素材点播")', 'emitWallPanelCode(folderKey, "点歌")'].sort());
   const preview = methodBody('startGroupPreview');
   assert.ok(preview.indexOf('armPreview(folderId, winId, file, filename, maxMs)') < preview.indexOf('emitWallPanelCode(folderId, "试播")'),
     '试播起播成功后才代发（armPreview 之前不动总线）');

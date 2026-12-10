@@ -1861,10 +1861,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * PAD 切素材时代墙板发码：把该格的「发码」指纹原样写回 485，给中控换灯光场景。
-     * 只挂在 PAD 主动切格的入口上（素材点播 / 试播）；墙板帧本身不原样转发，
-     * 避免中控在同一条线上听见自己链路的码而重复触发。folderKey 形如 "A01"/"B02"，
-     * 发码表按裸格名 "01" 存（与学习表同一个格子尺）。
+     * PAD 切素材/点歌时代墙板发码：把该格的「发码」指纹原样写回 485，给中控换灯光场景。
+     * 只挂在 PAD 主动切格的入口上（素材点播 / 试播 / 派对点歌）；墙板帧本身不原样转发，
+     * 避免中控在同一条线上听见自己链路的码而重复触发。folderKey 形如 "A01"/"B31"，
+     * 发码表按裸格名 "01" 存（与学习表同一个格子尺，派对五夹 31~35 同样有效）。
      */
     private fun emitWallPanelCode(folderKey: String, origin: String) {
         val fid = folderKey.trim().replace(Regex("^[AB](?=\\d{2}$)"), "")
@@ -9736,6 +9736,8 @@ class MainActivity : AppCompatActivity() {
             armKaraokeTick()
             logToFile("点歌起播：$folderKey/${queue[idx].name}（整夹 ${queue.size} 只，第 ${idx + 1} 首）",
                 "INFO", "PLAYBACK", "SONG")
+            // 派对五夹点歌同样代墙板发码：PAD 点哪个夹的歌，中控就把灯光切到那个夹对应场景
+            emitWallPanelCode(folderKey, "点歌")
             publishAck(cmdId, true)
             // 起播这一刻 active 才置真，监听器里的换歌心跳会被闸门挡掉；这里补一发，快照立刻带上新歌
             statusHandler.post { sendStatus("online") }
