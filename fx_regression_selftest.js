@@ -275,7 +275,19 @@ test('频闪跟帧时钟走，特效命令跳过命令队列直达执行', () =>
   assert.match(strobe, /500_000_000\.0 \/ fxStrobeHz/);
   assert.match(source, /import android\.view\.Choreographer\n/);
   assert.match(source, /mqttHandler\.postAtFrontOfQueue \{\s+if \(exited\)/);
-  assert.match(source, /mqttHandler\.postAtFrontOfQueue \{\s+fx\.clearRemote\(\)/);
+  assert.match(source, /mqttHandler\.postAtFrontOfQueue \{\s+if \(clearTs > 0\) fxClearTs = maxOf\(fxClearTs, clearTs\)/);
+});
+
+test('乱序保护：PAD 松手停止不等回执，箱子按时间戳丢弃旧命令', () => {
+  assert.match(source, /private val fxLastCmdTs = HashMap<FxKind, Long>\(\)/);
+  assert.match(source, /private var fxClearTs = 0L/);
+  assert.match(source, /val cmdTs = cmd\.optLong\("ts", 0L\)/);
+  assert.match(source, /if \(cmdTs > 0 && \(cmdTs < lastTs \|\| cmdTs < fxClearTs\)\)/,
+    '每通道只认更新的时间戳，全释放是地板');
+  assert.match(source, /乱序旧命令丢弃/, '丢弃要留日志');
+  assert.match(source, /if \(cmdTs > 0\) fxLastCmdTs\[kind\] = cmdTs/, '校验通过即记时间戳');
+  assert.match(source, /if \(clearTs > 0\) fxClearTs = maxOf\(fxClearTs, clearTs\)/,
+    'fx_clear 抬高地板，清理前发出的特效命令晚到也不生效');
 });
 
 console.log(`fx regression selftest: ${checks} checks passed`);

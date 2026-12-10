@@ -400,6 +400,10 @@ class MainActivity : AppCompatActivity() {
     private var fxCurtainAux: View? = null
     private var fxStrobeFrame: Choreographer.FrameCallback? = null
     private var fxStrobeNextNs = 0L
+    /** 远端特效每个通道最后落地的命令时间戳：PAD 松手停止不再等前一条回执，旧命令可能晚到 */
+    private val fxLastCmdTs = HashMap<FxKind, Long>()
+    /** 特效全释放的时间戳地板：清理前发出的特效命令即使晚到也不再生效 */
+    private var fxClearTs = 0L
     private var fxRotateTick: Runnable? = null
     /** 跳动：120 BPM 一拍一循环，缩放与 DMX ZOOM 相乘后落到窗口容器 */
     private var fxBounceOn = false
@@ -4111,6 +4115,7 @@ class MainActivity : AppCompatActivity() {
                     val kindName = cmd.optString("kind", "").uppercase()
                     val kind = FxKind.values().firstOrNull { it.name == kindName }
                     val value = cmd.optDouble("value", 0.0).toFloat()
+                    val cmdTs = cmd.optLong("ts", 0L)
                     if (kind == null) {
                         ack(false, "UNKNOWN")
                     } else {
@@ -4119,6 +4124,15 @@ class MainActivity : AppCompatActivity() {
                         mqttHandler.postAtFrontOfQueue {
                             if (exited) {
                                 publishAck(cmdId, false, "OFFLINE")
+                                return@postAtFrontOfQueue
+                            }
+                            // 乱序保护：PAD 松手「停」不再等前一条「开」的回执，两条命令可能倒着到。
+                            // 每个通道只认时间戳更新的那条，旧命令直接作废（仍回 ok，PAD 不必弹错）
+                            val lastTs = fxLastCmdTs[kind] ?: 0L
+                            if (cmdTs > 0 && (cmdTs < lastTs || cmdTs < fxClearTs)) {
+                                logToFile("远端特效 $kind=$value 乱序旧命令丢弃（ts $cmdTs < ${maxOf(lastTs, fxClearTs)}）",
+                                    "INFO", "FX", "STALE")
+                                publishAck(cmdId, true)
                                 return@postAtFrontOfQueue
                             }
                             // COLOR / STROBE_COLOR 是枚举线序：越界一律拒，不静默夹进合法值
@@ -4135,6 +4149,8 @@ class MainActivity : AppCompatActivity() {
                                 publishAck(cmdId, false, "CONFLICT")
                                 return@postAtFrontOfQueue
                             }
+                            // 校验通过即记下这条的时间戳：之后晚到的旧命令一律进不来
+                            if (cmdTs > 0) fxLastCmdTs[kind] = cmdTs
                             when (fx.apply(kind, raw, FxOwner.REMOTE)) {
                                 FxResult.RejectedBusy -> {
                                     logToFile("远端特效 $kind=$value：DMX 正持有，回 BUSY", "INFO", "FX", "BUSY")
@@ -4150,7 +4166,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 "fx_clear" -> {
                     ackDone = true
+                    // 全释放是地板：之前发出的特效命令即使晚到也不再生效
+                    val clearTs = cmd.optLong("ts", 0L)
                     mqttHandler.postAtFrontOfQueue {
+                        if (clearTs > 0) fxClearTs = maxOf(fxClearTs, clearTs)
                         fx.clearRemote()
                         logToFile("远端特效全部释放（DMX 持有状态保留）", "INFO", "FX", "CLEAR")
                         publishAck(cmdId, true)
