@@ -63,6 +63,16 @@ test('按幕兜底：A 幕素材落 SCENE_A 窗，开着的那扇优先、共享
   assert.match(pick, /winShareGroup\[it\]\?\.leaderId == it/);
 });
 
+test('素材板块只收 DJ 点歌窗叠层，不收 MTV 与声音；DJ 板块与墙板切格仍整段收点歌', () => {
+  const secAt = method.indexOf('val secondKey');
+  const tearAt = method.indexOf('stopHdmiMaterialLayers("素材板块切素材")');
+  assert.ok(secAt > 0 && tearAt > secAt, '收叠层要落在素材板块分支里');
+  assert.doesNotMatch(method.slice(secAt, tearAt), /stopKaraoke\(\)/, '素材板块分支不收歌（MTV 与声音保留）');
+  const dj = method.slice(method.indexOf('if (folderKey == "A30")'), secAt);
+  assert.match(dj, /if \(karaoke\.active\) \{[\s\S]*?stopKaraoke\(\)/, 'DJ 板块仍整段收点歌');
+  assert.match(methodBody('applyPanelSource'), /if \(karaoke\.active\) \{[\s\S]*?stopKaraoke\(\)/, '墙板/DMX 切格仍全收');
+});
+
 test('试播进行中一律拒播，素材不抢试播画面', () => {
   assert.match(method, /if \(previews\.isNotEmpty\(\)\) \{\s+logToFile\("素材点播拒绝：试播进行中（试播=最高权限）"/);
   assert.match(method, /publishAck\(cmdId, false, "BUSY"\)/);

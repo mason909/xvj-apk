@@ -9243,6 +9243,7 @@ class MainActivity : AppCompatActivity() {
      * PAD 素材点播：每个素材目录在每块屏上各有一路解码（共享组取基准那一路），换成的单只素材。
      * target=all：DJ（A30）主副屏每一扇素材窗全切并盖点歌窗；素材板块（A01~A10）每扇窗按自己的幕
      * 分派——第一幕窗播点的这只，第二幕窗同号夹有素材播第二幕素材、没有就同步播这只。
+     * 素材板块只收 DJ 盖在点歌窗上的叠层（MTV 与声音都不收，2026-12-10 老板口径）。
      * main/second 只给旧版 PAD 用。
      * 只换 playlist，不开第二路解码；落点账记到点播那一格，切格/重建/墙板照常按 config 恢复成本格轮播。
      */
@@ -9334,10 +9335,9 @@ class MainActivity : AppCompatActivity() {
                     playMaterialIn(winId, file, folderKey, filename)
                 }
             }
-            if (karaoke.active) {
-                stopKaraoke()
-                logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
-            }
+            // 2026-12-10 老板口径：素材板块只收 DJ 盖在点歌窗上的那层画面（A30 点播留下的叠层），
+            // MTV 画面与声音都不收——歌照播，点歌窗露回 MTV。DJ 板块与墙板切格仍是整段收点歌。
+            stopHdmiMaterialLayers("素材板块切素材")
             applyHdmiVisibility(appliedScenes, listOfNotNull(folderKey, secondKey?.takeIf { landedSecond }))
             emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
