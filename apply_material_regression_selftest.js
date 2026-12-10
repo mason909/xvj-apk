@@ -45,7 +45,17 @@ test('DJ（A30）all 口径切每块屏的每一扇素材窗（共享组只调�
 });
 
 test('素材板块（A01~A10）保持原逻辑：每块屏各自兜底挑一扇窗', () => {
-  assert.match(method, /素材板块原逻辑[\s\S]*?val picks = roots\.mapNotNull \{ root ->\s+materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)\s+\}/);
+  assert.match(method, /素材板块原逻辑[\s\S]*?val picks = roots\.mapNotNull \{ root ->\s+materialWindowOn\(folderKey, root\) \?: sceneWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)\s+\}/);
+});
+
+test('按幕兜底：A 幕素材落 SCENE_A 窗，开着的那扇优先、共享组基准优先', () => {
+  const pick = methodBody('sceneWindowOn');
+  assert.match(pick, /folderKey\.startsWith\("B", ignoreCase = true\)/);
+  assert.match(pick, /"SCENE_B" else "SCENE_A"/);
+  assert.match(pick, /windowContentSigs\[it\]\?\.startsWith\("\$sceneType\|"\)/);
+  assert.match(pick, /windowPlayers\.containsKey\(it\)/);
+  assert.match(pick, /visibility == View\.VISIBLE/);
+  assert.match(pick, /winShareGroup\[it\]\?\.leaderId == it/);
 });
 
 test('试播进行中一律拒播，素材不抢试播画面', () => {
@@ -69,7 +79,7 @@ test('同目录窗口优先共享组基准且只认有解码器的窗', () => {
 });
 
 test('旧版 main/second 口径仍按屏挑窗（同名窗优先、通用窗兜底）', () => {
-  assert.match(method, /materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)/);
+  assert.match(method, /materialWindowOn\(folderKey, root\) \?: sceneWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)/);
   assert.match(anyPlayerOn, /rootOfWinView\(it\.key\) === root && windowPlayers\.containsKey\(it\.key\)/);
 });
 

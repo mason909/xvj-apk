@@ -9284,7 +9284,7 @@ class MainActivity : AppCompatActivity() {
             }
             // 素材板块原逻辑（2026-12-10 明确保留）：每块屏各自兜底挑一扇素材窗，不碰点歌窗叠层
             val picks = roots.mapNotNull { root ->
-                materialWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
+                materialWindowOn(folderKey, root) ?: sceneWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
             }
             if (picks.isEmpty()) {
                 logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
@@ -9309,7 +9309,7 @@ class MainActivity : AppCompatActivity() {
         val alternate: ViewGroup? = if (target == "second") flSurface else auxRoot
         // 房间可能只在一块屏放素材窗；所选屏无窗时落到另一块，避免 PAD 默认主屏在异显布局下必然被拒。
         val winId = listOfNotNull(preferred, alternate).distinct().firstNotNullOfOrNull { root ->
-            materialWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
+            materialWindowOn(folderKey, root) ?: sceneWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
         }
         if (winId == null) {
             logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
@@ -9337,6 +9337,25 @@ class MainActivity : AppCompatActivity() {
             .filter { it.value.folderKey == folderKey && rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
             .map { it.key }.sorted()
         return onFolder.firstOrNull { winShareGroup[it]?.leaderId == it } ?: onFolder.firstOrNull()
+    }
+
+    /**
+     * 按幕兜底：素材板块的 A01~A10 在配置里通常没有窗直接挂着（窗默认播 A01），
+     * 谁也不会"恰好等于"那一格。以前兜底按 winId 排序挑，碰巧选中第二幕的窗，
+     * 素材就只落在第二幕。这里先认窗口内容类型（A 幕素材→SCENE_A 窗，B 幕→SCENE_B 窗），
+     * 同幕里优先开着的那扇、再优先共享组基准。
+     */
+    private fun sceneWindowOn(folderKey: String, root: ViewGroup): String? {
+        val sceneType = if (folderKey.startsWith("B", ignoreCase = true)) "SCENE_B" else "SCENE_A"
+        val onScene = videoSurfaces.keys
+            .filter {
+                windowContentSigs[it]?.startsWith("$sceneType|") == true &&
+                    rootOfWinView(it) === root && windowPlayers.containsKey(it)
+            }
+            .sorted()
+        val visible = onScene.filter { windowViews[it]?.visibility == View.VISIBLE }
+        val pool = visible.ifEmpty { onScene }
+        return pool.firstOrNull { winShareGroup[it]?.leaderId == it } ?: pool.firstOrNull()
     }
 
     private fun anyPlayerWindowOn(root: ViewGroup): String? =
