@@ -2941,15 +2941,36 @@ class MainActivity : AppCompatActivity() {
         val beforeFolders = follows.associate { (id, _) -> id to videoSurfaces[id]?.folderKey }
         for ((winId, content) in follows) {
             endPreviewCovering(winId, if (repeat) "${noun}重复触发" else "${noun}切换")
-            val folderId = resolved[winId]
+            var folderId = resolved[winId]
+            // 2026-12-10 老板定调：第二幕窗有第二幕素材播第二幕，没有就同步播第一幕同号夹，不许停在旧画面。
+            // 幕归属按配置 content.type 认：第二幕窗回落播过 A 格之后 folderKey 带 A 前缀，只看它会认错。
+            // 有没有素材按磁盘真值判（映射可能先于素材落地更新，按映射会误判成"有"而停旧画面）。
+            val act = sceneOfWindowConfig(winId)
+            val panelNo = if (content.optBoolean("follow", false)) panelFolderFor()?.trim()?.toIntOrNull() else null
+            if (act == "B" && panelNo != null && (folderId == null || !folderHasVideos(folderId))) {
+                val own = sceneFolderKey("B", panelNo)
+                val first = sceneFolderKey("A", panelNo)
+                when {
+                    folderHasVideos(own) -> {
+                        logToFile("窗口 [$winId] 第二幕映射缺 $own，按同号夹磁盘素材直播", "INFO", cat, "FALLBACK")
+                        folderId = own
+                    }
+                    folderHasVideos(first) -> {
+                        logToFile("窗口 [$winId] 第二幕 $own 无素材，回落第一幕 $first", "INFO", cat, "FALLBACK")
+                        folderId = first
+                    }
+                }
+            }
             if (folderId == null) {
                 Log.w(TAG, "窗口 $winId 跟随${noun} ${describeSource(source)} 解析不到可播的文件夹，保持原画面")
                 logToFile("窗口 [$winId] ${describeSource(source)} 无可播文件夹，保持原画面", "WARN", cat, "SKIP")
                 continue
             }
             // DMX 只动该幕里开了 DMX512 控制的格子：没开的那一幕回到自己的固定逻辑，
-            // 不能因为同一路通道就跟着跳格（A/B 是两套节目）。
-            if (dmx && !dmxAllowedFor(scenes, folderId, content)) {
+            // 不能因为同一路通道就跟着跳格（A/B 是两套节目）。闸门按窗口自己的幕判，
+            // 回落播第一幕素材时也不该被第一幕的开关影响。
+            val gateFolder = if (act != null && panelNo != null) sceneFolderKey(act, panelNo) else folderId
+            if (dmx && !dmxAllowedFor(scenes, gateFolder, content)) {
                 logToFile("DMX 触发 → 文件夹 $folderId 所在幕未开 DMX512 控制，窗口 [$winId] 保持原画面", "INFO", cat, "SKIP")
                 continue
             }
@@ -9220,7 +9241,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * PAD 素材点播：每个素材目录在每块屏上各有一路解码（共享组取基准那一路），换成的单只素材。
-     * target=all：DJ（A30）主副屏每一扇素材窗全切并盖点歌窗；素材板块（A01~A10）每屏挑一扇（原逻辑）。
+     * target=all：DJ（A30）主副屏每一扇素材窗全切并盖点歌窗；素材板块（A01~A10）每扇窗按自己的幕
+     * 分派——第一幕窗播点的这只，第二幕窗同号夹有素材播第二幕素材、没有就同步播这只。
      * main/second 只给旧版 PAD 用。
      * 只换 playlist，不开第二路解码；落点账记到点播那一格，切格/重建/墙板照常按 config 恢复成本格轮播。
      */
@@ -9282,24 +9304,41 @@ class MainActivity : AppCompatActivity() {
                 sendStatus("online")
                 return
             }
-            // 素材板块原逻辑（2026-12-10 明确保留）：每块屏各自兜底挑一扇素材窗，不碰点歌窗叠层
-            val picks = roots.mapNotNull { root ->
-                materialWindowOn(folderKey, root) ?: sceneWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
+            // 素材板块（A01~A10）按幕分派（2026-12-10 老板定调）：每扇素材窗都按自己的幕参与 ——
+            // 第二幕窗同号夹有素材就播第二幕素材，没有就同步播第一幕这只；第一幕窗播点的这只。
+            // 共享组跟随窗没有播放器，由基准窗那一路代记账（playMaterialIn / playFolderInWindow 里写）。
+            val number = folderKey.trim().let {
+                when {
+                    it.length == 3 && it[0].uppercaseChar() == 'A' -> it.substring(1).toIntOrNull()
+                    it.length == 2 && it.all(Char::isDigit) -> it.toIntOrNull()
+                    else -> null
+                }
             }
+            val secondKey = number?.let { sceneFolderKey("B", it) }
+            val picks = videoSurfaces.keys
+                .filter { windowPlayers.containsKey(it) }
+                .sorted()
+                .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
             if (picks.isEmpty()) {
                 logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
                 publishAck(cmdId, false, "CONFLICT")
                 return
             }
-            if (roots.none { materialWindowOn(folderKey, it) != null }) {
-                logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
+            var landedSecond = false
+            for (winId in picks) {
+                val act = sceneOfWindowConfig(winId) ?: sceneOfWindow(winId)
+                if (act == "B" && secondKey != null && folderHasVideos(secondKey)) {
+                    playFolderInWindow(winId, secondKey)
+                    if (videoSurfaces[winId]?.folderKey == secondKey) landedSecond = true
+                } else {
+                    playMaterialIn(winId, file, folderKey, filename)
+                }
             }
-            picks.forEach { playMaterialIn(it, file, folderKey, filename) }
             if (karaoke.active) {
                 stopKaraoke()
                 logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
             }
-            applyHdmiVisibility(appliedScenes, listOf(folderKey))
+            applyHdmiVisibility(appliedScenes, listOfNotNull(folderKey, secondKey?.takeIf { landedSecond }))
             emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
             sendStatus("online")

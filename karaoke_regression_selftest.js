@@ -200,6 +200,20 @@ test('墙板/DMX 有效触发让位（2026-12-04「播了 MTV 之后按墙板要
     '全关码必须在查绑定表之前就 return');
 });
 
+test('墙板切格：第二幕窗同号夹无素材就回落播第一幕（2026-12-10 老板定调，不许停旧画面）', () => {
+  const panel = method('applyPanelSource');
+  assert.match(panel, /val act = sceneOfWindowConfig\(winId\)/);
+  assert.match(panel, /val panelNo = if \(content\.optBoolean\("follow", false\)\) panelFolderFor\(\)\?\.trim\(\)\?\.toIntOrNull\(\)/);
+  assert.match(panel, /if \(act == "B" && panelNo != null && \(folderId == null \|\| !folderHasVideos\(folderId\)\)\)/);
+  assert.match(panel, /val own = sceneFolderKey\("B", panelNo\)/);
+  assert.match(panel, /folderHasVideos\(own\) -> \{[\s\S]*?folderId = own/);
+  assert.match(panel, /folderHasVideos\(first\) -> \{[\s\S]*?回落第一幕 \$first[\s\S]*?folderId = first/);
+  assert.match(panel, /val gateFolder = if \(act != null && panelNo != null\) sceneFolderKey\(act, panelNo\) else folderId/);
+  assert.match(panel, /dmxAllowedFor\(scenes, gateFolder, content\)/);
+  assert.ok(panel.indexOf('var folderId = resolved[winId]') < panel.indexOf('playFolderInWindow(winId, folderId)'),
+    '回落必须发生在换片之前');
+});
+
 test('心跳 song 快照：active 才带，六字段与契约一致（folder/material/position_ms/duration_ms/playing/loop）', () => {
   assert.match(status, /if \(karaoke\.active && karaoke\.folderKey\.isNotEmpty\(\)\) \{/);
   ['folder', 'material', 'position_ms', 'duration_ms', 'playing', 'loop'].forEach(k =>
