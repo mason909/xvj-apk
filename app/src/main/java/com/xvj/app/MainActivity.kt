@@ -9080,6 +9080,12 @@ class MainActivity : AppCompatActivity() {
             v.scaleX = scale
             v.scaleY = scale
         }
+        // 点歌窗素材叠层与窗口同矩形同中心：不跟转会与窗口错位，露出底色和旧rect的内容
+        for (layer in hdmiMaterialLayers.values) {
+            layer.container.rotation = deg
+            layer.container.scaleX = scale
+            layer.container.scaleY = scale
+        }
     }
 
     private fun applyFxPlayerSettings() {
@@ -9397,7 +9403,11 @@ class MainActivity : AppCompatActivity() {
             logToFile("素材点播：$folderKey/$filename → 点歌窗 $winId（${if (root === flSurface) "主屏" else "副屏"}）",
                 "INFO", "PLAYBACK", "MATERIAL")
         }
-        if (hdmiMaterialLayers.isNotEmpty()) restackFxLayers()
+        if (hdmiMaterialLayers.isNotEmpty()) {
+            // 叠层后加：特效正开着（旋转/缩放）时立刻补上当前变换，别等下一次特效帧
+            applyFxTransforms()
+            restackFxLayers()
+        }
     }
 
     private fun stopHdmiMaterialLayers(reason: String) {

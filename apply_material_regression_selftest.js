@@ -82,6 +82,10 @@ test('素材点播同时盖点歌窗：每扇 HDMI 窗一层静音叠层，起�
   assert.match(layers, /setFixedSize\(1920, 1080\)/);
   assert.match(layers, /setMediaItems\(listOf\(MediaItem\.fromUri\(Uri\.fromFile\(file\)\)\)\)/);
   assert.match(layers, /seekTo\(syncPosMs\)/);
+  assert.match(layers, /applyFxTransforms\(\)/, '叠层后加要把当前旋转/缩放补上');
+  const transforms = methodBody('applyFxTransforms');
+  assert.match(transforms, /for \(layer in hdmiMaterialLayers\.values\) \{[\s\S]*?layer\.container\.rotation = deg/,
+    '旋转/缩放要带着点歌窗叠层一起动');
 });
 
 test('旧版 main/second 仍按目标屏优先、另一块兜底', () => {
