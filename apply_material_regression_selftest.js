@@ -36,10 +36,16 @@ function test(name, fn) {
   console.log(`ok ${passed} - ${name}`);
 }
 
-test('all 口径切每块屏的每一扇素材窗（共享组只调基准那一路）', () => {
-  assert.match(method, /if \(target == "all"\)/);
+test('DJ（A30）all 口径切每块屏的每一扇素材窗（共享组只调基准那一路）', () => {
+  assert.match(method, /if \(folderKey == "A30"\)/);
   assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
+  assert.ok(method.indexOf('startHdmiMaterialLayers(file, folderKey, filename, syncPos)') < method.indexOf('素材板块原逻辑'),
+    '点歌窗叠层只挂在 DJ 分支里');
+});
+
+test('素材板块（A01~A10）保持原逻辑：每块屏各自兜底挑一扇窗', () => {
+  assert.match(method, /素材板块原逻辑[\s\S]*?val picks = roots\.mapNotNull \{ root ->\s+materialWindowOn\(folderKey, root\) \?: anyPlayerWindowOn\(root\)\s+\}/);
 });
 
 test('试播进行中一律拒播，素材不抢试播画面', () => {
@@ -109,7 +115,7 @@ test('all 与旧口径落地后都先同步该夹点歌窗配置、代发灯光�
 test('发码只挂在 PAD 主动切格的三处入口（素材点播 + 试播 + 派对点歌），墙板帧不转发', () => {
   const calls = source.match(/emitWallPanelCode\([^)]*"[^"]*"\)/g) || [];
   assert.deepEqual(calls.slice().sort(), ['emitWallPanelCode(folderId, "试播")', 'emitWallPanelCode(folderKey, "素材点播")',
-    'emitWallPanelCode(folderKey, "素材点播")', 'emitWallPanelCode(folderKey, "点歌")'].sort());
+    'emitWallPanelCode(folderKey, "素材点播")', 'emitWallPanelCode(folderKey, "素材点播")', 'emitWallPanelCode(folderKey, "点歌")'].sort());
   const preview = methodBody('startGroupPreview');
   assert.ok(preview.indexOf('armPreview(folderId, winId, file, filename, maxMs)') < preview.indexOf('emitWallPanelCode(folderId, "试播")'),
     '试播起播成功后才代发（armPreview 之前不动总线）');
@@ -170,7 +176,7 @@ test('心跳回传素材窗真值：每扇窗的在播夹/文件/是否点播', 
 
 test('点播落地后立刻补发心跳，PAD 不必等 30s 才看到 LIVE 真值', () => {
   const hits = method.match(/publishAck\(cmdId, true\)\s+sendStatus\("online"\)/g) || [];
-  assert.equal(hits.length, 2, 'all 与旧口径两条成功路径各一处');
+  assert.equal(hits.length, 3, 'DJ / 素材板块 / 旧口径三条成功路径各一处');
 });
 
 console.log(`\n${passed} 项素材点播回归全部通过`);

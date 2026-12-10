@@ -9193,7 +9193,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * PAD 素材点播：每个素材目录在每块屏上各有一路解码（共享组取基准那一路），换成的单只素材。
-     * target=all 时主副屏都切；main/second 只给旧版 PAD 用。
+     * target=all：DJ（A30）主副屏每一扇素材窗全切并盖点歌窗；素材板块（A01~A10）每屏挑一扇（原逻辑）。
+     * main/second 只给旧版 PAD 用。
      * 只换 playlist，不开第二路解码；落点账记到点播那一格，切格/重建/墙板照常按 config 恢复成本格轮播。
      */
     private fun applyRemoteMaterial(folderKey: String, filename: String, target: String, cmdId: String) {
@@ -9221,33 +9222,59 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (target == "all") {
-            // 2026-12-10 修「DJ 素材只在第二幕播」：一块屏上会同时挂着第一幕/第二幕的窗（台架主屏叠着两扇 A 窗、
-            // 副屏=A 窗 + B 窗），原先每屏只挑一扇，被叠住/另一幕的窗全部漏切。老板口径：所有屏幕上同步。
-            // 共享组的跟随窗没有播放器，由基准窗那一路代记账（playMaterialIn 里写）。
-            val picks = videoSurfaces.keys
-                .filter { windowPlayers.containsKey(it) }
-                .sorted()
-                .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
+            // 2026-12-10 老板口径：DJ 板块（A30）的素材在所有屏幕上同步——主副屏每一幕的素材窗全切，
+            // 点歌窗（HDMI）另盖一层静音叠层；素材板块（A01~A10）保持原逻辑，每块屏只切它那一扇窗。
+            if (folderKey == "A30") {
+                // 一块屏上会同时挂着第一幕/第二幕的窗（台架主屏叠着两扇 A 窗、副屏=A 窗 + B 窗），
+                // 原先每屏只挑一扇，被叠住/另一幕的窗全部漏切。
+                // 共享组的跟随窗没有播放器，由基准窗那一路代记账（playMaterialIn 里写）。
+                val picks = videoSurfaces.keys
+                    .filter { windowPlayers.containsKey(it) }
+                    .sorted()
+                    .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
+                if (picks.isEmpty()) {
+                    logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
+                    publishAck(cmdId, false, "CONFLICT")
+                    return
+                }
+                // 起点对齐：点歌窗叠层追着素材窗当前位置起播，两处画面不至于差一大截
+                val syncPos = picks.firstNotNullOfOrNull { windowPlayers[it]?.currentPosition } ?: 0L
+                picks.forEach { playMaterialIn(it, file, folderKey, filename) }
+                // 2026-12-07 新口径：切 VJ 素材 = 点歌画面与声音一起收（与墙板切格同语义），不再「让位留声」。
+                // 先收歌再动点歌屏显隐：重挂入口看 active 闸门，收过的不会因为显隐又挂回来
+                if (karaoke.active) {
+                    stopKaraoke()
+                    logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
+                }
+                // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
+                // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
+                applyHdmiVisibility(appliedScenes, listOf(folderKey))
+                // 点歌窗（HDMI）没有素材播放器，另盖一层静音叠层把同一只素材播上去；窗本身开没开都盖，
+                // 位置按它配置的矩形——点歌窗没有外接信号也照出画面
+                startHdmiMaterialLayers(file, folderKey, filename, syncPos)
+                emitWallPanelCode(folderKey, "素材点播")
+                publishAck(cmdId, true)
+                sendStatus("online")
+                return
+            }
+            // 素材板块原逻辑（2026-12-10 明确保留）：每块屏各自兜底挑一扇素材窗，不碰点歌窗叠层
+            val picks = roots.mapNotNull { root ->
+                materialWindowOn(folderKey, root) ?: anyPlayerWindowOn(root)
+            }
             if (picks.isEmpty()) {
                 logToFile("素材点播拒绝：主副屏都没有可播的素材窗", "WARN", "PLAYBACK", "MATERIAL")
                 publishAck(cmdId, false, "CONFLICT")
                 return
             }
-            // 起点对齐：点歌窗叠层追着素材窗当前位置起播，两处画面不至于差一大截
-            val syncPos = picks.firstNotNullOfOrNull { windowPlayers[it]?.currentPosition } ?: 0L
+            if (roots.none { materialWindowOn(folderKey, it) != null }) {
+                logToFile("素材点播：没有 $folderKey 素材窗，改落通用窗", "INFO", "PLAYBACK", "MATERIAL")
+            }
             picks.forEach { playMaterialIn(it, file, folderKey, filename) }
-            // 2026-12-07 新口径：切 VJ 素材 = 点歌画面与声音一起收（与墙板切格同语义），不再「让位留声」。
-            // 先收歌再动点歌屏显隐：重挂入口看 active 闸门，收过的不会因为显隐又挂回来
             if (karaoke.active) {
                 stopKaraoke()
                 logToFile("素材点播：点歌画面与声音一起收（$folderKey/$filename）", "INFO", "PLAYBACK", "MATERIAL")
             }
-            // 老板定调（2026-12-03）：PAD 选中哪格的素材，就同步执行一次那一格的点歌窗配置，
-            // 与墙板换格同口径——只认这次真落到的格，旧格不替它决定显隐
             applyHdmiVisibility(appliedScenes, listOf(folderKey))
-            // 点歌窗（HDMI）没有素材播放器，另盖一层静音叠层把同一只素材播上去（2026-12-10 老板口径：
-            // DJ 素材要覆盖点歌窗；窗本身开没开都盖，位置就按它配置的矩形）
-            startHdmiMaterialLayers(file, folderKey, filename, syncPos)
             emitWallPanelCode(folderKey, "素材点播")
             publishAck(cmdId, true)
             sendStatus("online")
