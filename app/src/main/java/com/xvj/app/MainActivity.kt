@@ -149,6 +149,8 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -222,6 +224,7 @@ import java.io.RandomAccessFile
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -1037,6 +1040,8 @@ class MainActivity : AppCompatActivity() {
 
         // 连接MQTT（注册→授权回执里带 scenes 时才第一次 applySceneConfigs）
         connectMQTT()
+        // 门店换网（有线插拔、Wi-Fi 切换）后不等 Paho 退避到 300s：默认网络一变就提前重连
+        watchDefaultNetwork()
         checkForUpdate() // 检查更新
 
         // 画面真在跑了：清掉退出标记，碰一下心跳信标，再把命交给 :keepalive 进程盯着（见 KeepAliveService）。
@@ -3478,21 +3483,34 @@ class MainActivity : AppCompatActivity() {
     // 一次网络抖动就能排队好几个重连，之后每个又各自再排 —— 越重试越密。
     @Volatile private var mqttReconnectScheduled = false
 
-    private fun reconnectMQTT() {
+    /** 排队中的重连任务：网络变化要"提前重连"时先把它取消，避免旧任务晚一步又踢一次连接 */
+    @Volatile private var mqttReconnectFuture: ScheduledFuture<*>? = null
+
+    /** 默认网络回调：注册时记一个时间戳，吞掉注册瞬间那次 onAvailable，别和开机首连抢跑 */
+    private var defaultNetCallback: ConnectivityManager.NetworkCallback? = null
+    private var mqttLastNetReconnectMs = 0L
+
+    private fun reconnectMQTT(immediate: Boolean = false) {
         if (mqttReconnectScheduled) {
             Log.d(TAG, "重连已在排队（${mqttReconnectDelaySeconds}s 后），忽略重复调度")
             return
         }
         mqttReconnectScheduled = true
-        val delayMs = (mqttReconnectDelaySeconds * 1000).toLong()
+        if (immediate) {
+            // 网络刚恢复：清零退避，立刻连，别让它再等 5s 起步
+            mqttReconnectDelaySeconds = 5
+            mqttReconnectAttempts = 0
+        }
+        val delayMs = if (immediate) 0L else (mqttReconnectDelaySeconds * 1000).toLong()
         // 排程不能挂在 mqttHandler（=主线程 Looper）上：主线程一旦被窗口重建/解码器拖住，
         // 排队里的重连永远轮不到，设备就带着还在播的界面一起离线，直到有人手动点开 app。
         // 201 上 171 断线后 45 分钟不回，就是这个形状。
         // 显式写 Runnable：schedule 有 Runnable/Callable 两个重载，闭包末尾只要留出一个非 Unit
         // 返回值（比如 Handler.post 的 boolean），Kotlin 就会在两个重载之间报歧义。
-        reconnectScheduler.schedule(Runnable {
+        mqttReconnectFuture = reconnectScheduler.schedule(Runnable {
             // 放行闸门：本次尝试若再失败，失败分支需要能重新排下一次
             mqttReconnectScheduled = false
+            mqttReconnectFuture = null
             // Activity 已退场（OTA 安装/系统回收/kiosk 重启）就别再起连接：重连成功后 MQTT 回调
             // 会继续往已销毁的界面 post 状态文本、弹窗，客户端也再没人 disconnect
             if (isFinishing || isDestroyed) {
@@ -3518,6 +3536,39 @@ class MainActivity : AppCompatActivity() {
         // 指数退避：5s → 10s → 20s → 40s → 80s → 160s → 300s（上限）
         mqttReconnectDelaySeconds = minOf(mqttReconnectDelaySeconds * 2, mqttMaxReconnectDelaySeconds)
         Log.d(TAG, "MQTT重连失败 #${mqttReconnectAttempts}，${mqttReconnectDelaySeconds}s 后重试")
+    }
+
+    /**
+     * 门店网络兜底：监听系统默认网络（有线/无线都能覆盖）。
+     * 换网时旧 TCP 必断，Paho 只会在心跳超时后走退避（可能已退到 300s），
+     * 这里在 onAvailable 时清零退避立即重连，把离线窗口从分钟级压到秒级。
+     * 只认 onAvailable：onLost 时无处可连，交给 Paho 自己的 connectionLost 退避。
+     */
+    private fun watchDefaultNetwork() {
+        if (defaultNetCallback != null) return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        mqttLastNetReconnectMs = SystemClock.elapsedRealtime()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - mqttLastNetReconnectMs < 3000) return   // 注册瞬间那次 onAvailable 不算换网
+                mqttLastNetReconnectMs = now
+                mqttHandler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    Log.d(TAG, "默认网络变化，提前重连 MQTT")
+                    mqttReconnectFuture?.cancel(false)
+                    mqttReconnectFuture = null
+                    mqttReconnectScheduled = false
+                    reconnectMQTT(immediate = true)
+                }
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            defaultNetCallback = cb
+        } catch (e: Exception) {
+            Log.w(TAG, "注册默认网络回调失败: ${e.message}")
+        }
     }
 
     // 【A-04】 MQTT 消息处理 & 分发
@@ -4788,6 +4839,11 @@ class MainActivity : AppCompatActivity() {
             (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.unregisterDisplayListener(l)
         }
         displayListener = null
+        // 默认网络回调随 Activity 收摊：留着它下次重建时会再注册一份，换网一口气排两次重连
+        defaultNetCallback?.let { cb ->
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(cb)
+        }
+        defaultNetCallback = null
         dismissAuxPresentation()
         // mqttHandler 上挂着窗口启播、rev 记账、重连倒计时、进度条刷新，全部按"界面还在"写的，
         // 必须在 releaseAllWindows 之前清空，否则播放器 release 后仍有 post 排队进来
