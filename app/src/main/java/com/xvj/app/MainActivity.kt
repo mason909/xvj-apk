@@ -8258,7 +8258,11 @@ class MainActivity : AppCompatActivity() {
         return sceneOfWindowConfig(winId)
     }
 
-    /** 只看配置 content.type 的幕归属（窗口落在别幕的格上时仍认自己的幕，派对回落切夹要按这个认） */
+    /**
+     * 只看配置 content.type 的幕归属。窗口挂在哪一幕的清单里不等于它播哪一幕的素材：
+     * 第二幕窗就挂在 scenes.A.windows 里、type 是 SCENE_B（台架 2026-12-10 实测）。
+     * 派对回落切夹必须按这个认，否则回落播过一次 A 格之后 folderKey 带 A 前缀，就再也认不回第二幕。
+     */
     private fun sceneOfWindowConfig(winId: String): String? {
         val scenes = appliedScenes ?: return null
         for (k in listOf("A", "B")) {
@@ -8266,8 +8270,11 @@ class MainActivity : AppCompatActivity() {
             for (i in 0 until arr.length()) {
                 val w = arr.optJSONObject(i) ?: continue
                 if (w.optString("id") != winId) continue
-                val type = w.optJSONObject("content")?.optString("type", "")?.uppercase()
-                return if (type == "SCENE_$k") k else null
+                return when (w.optJSONObject("content")?.optString("type", "")?.uppercase()) {
+                    "SCENE_A" -> "A"
+                    "SCENE_B" -> "B"
+                    else -> null
+                }
             }
         }
         return null
