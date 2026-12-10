@@ -9133,30 +9133,35 @@ class MainActivity : AppCompatActivity() {
             if (scene == songScene || folderHasVideos(own)) return own to own
             return own to sceneFolderKey(songScene, mapped)
         }
-        val roots = listOfNotNull(flSurface, auxRoot).distinct()
-        // 每块屏挑一扇能认出幕的素材窗：已在目标格上的优先（不动画面），否则取第一扇
-        val picks = roots.mapNotNull { root ->
-            val windows = videoSurfaces.keys
-                .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) }
-                .sorted()
-            val onTarget = windows.firstOrNull { winId ->
-                val keys = targetKeysOf(winId) ?: return@firstOrNull false
-                videoSurfaces[winId]?.folderKey == keys.second
+        // 一块屏可以同时挂着第一幕/第二幕的窗（台架副屏=A 窗 866150 + B 窗 7433267），
+        // 每扇都按自己的幕切，不能每屏只挑一扇；共享组只调基准那一路（跟随窗由它代记账）。
+        val all = mutableListOf<Pair<String, Pair<String, String>>>()
+        for (root in listOfNotNull(flSurface, auxRoot).distinct()) {
+            for (winId in videoSurfaces.keys
+                    .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) }
+                    .sorted()) {
+                val keys = targetKeysOf(winId) ?: continue
+                val grp = winShareGroup[winId]
+                if (grp != null && grp.leaderId != winId) continue
+                all += winId to keys
             }
-            val winId = onTarget ?: windows.firstOrNull { winScene(it) != null } ?: return@mapNotNull null
-            val keys = targetKeysOf(winId) ?: return@mapNotNull null
-            winId to keys
         }
-        if (picks.isEmpty()) {
+        if (all.isEmpty()) {
             logToFile("派对背景素材：没有可播的素材窗（曲库 $songFolder → $mapped）",
                 "WARN", "PLAYBACK", "MATERIAL")
             return
         }
-        picks.forEach { (winId, keys) -> playFolderInWindow(winId, keys.second) }
-        val detail = picks.joinToString("、") { (_, keys) ->
-            if (keys.first != keys.second) "${keys.first}→${keys.second}" else keys.second
+        fun describe(pairs: List<Pair<String, Pair<String, String>>>): String =
+            pairs.map { (_, keys) -> if (keys.first != keys.second) "${keys.first}→${keys.second}" else keys.second }
+                .distinct().joinToString("、")
+        val picks = all.filter { (winId, keys) -> videoSurfaces[winId]?.folderKey != keys.second }
+        if (picks.isEmpty()) {
+            logToFile("派对背景素材：曲库 $songFolder → ${describe(all)}（已在目标格，不重复切）",
+                "INFO", "PLAYBACK", "MATERIAL")
+            return
         }
-        logToFile("派对背景素材：曲库 $songFolder → $detail（${picks.size} 块屏），点歌继续",
+        picks.forEach { (winId, keys) -> playFolderInWindow(winId, keys.second) }
+        logToFile("派对背景素材：曲库 $songFolder → ${describe(picks)}（${picks.size} 扇窗），点歌继续",
             "INFO", "PLAYBACK", "MATERIAL")
     }
 
