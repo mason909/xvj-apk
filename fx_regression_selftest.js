@@ -97,6 +97,20 @@ test('墙板全关始终全黑且不闪白', () => {
   assert.deepEqual(calls.map(c => c[3]), [0, 0, 1, 1]);
 });
 
+test('频闪按下第一帧就是亮帧：先同步点亮，第一个半周期后才翻暗', () => {
+  const strobe = method('restartFxStrobe');
+  assert.match(strobe, /fxStrobeOn = true\s+updateFxCurtains\(\)/,
+    '启动必须先落亮帧，不能等帧回调');
+  assert.ok(strobe.indexOf('fxStrobeOn = true') < strobe.indexOf('postFrameCallback'),
+    '点亮必须早于挂帧回调');
+  assert.match(strobe, /if \(fxStrobeHz <= 0f\) \{\s+fxStrobeOn = false\s+updateFxCurtains\(\)/,
+    '只有释放才置暗');
+  assert.match(strobe, /if \(fxStrobeNextNs == 0L\) \{\s*\/\/[^\n]*\n\s*fxStrobeNextNs = frameTimeNanos \+ halfNs/,
+    '首帧只定相位，不得当帧翻转');
+  assert.doesNotMatch(strobe, /fxStrobeNextNs = frameTimeNanos\s*$/m,
+    '旧写法首帧立刻翻转会把亮帧吞掉');
+});
+
 test('释放频闪回到独立黑场基线', () => {
   const calls = render({ fxStrobeHz: 0, fxStrobeOn: true });
   assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0]);

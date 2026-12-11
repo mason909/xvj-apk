@@ -9066,18 +9066,23 @@ class MainActivity : AppCompatActivity() {
     private fun restartFxStrobe() {
         fxStrobeFrame?.let { Choreographer.getInstance().removeFrameCallback(it) }
         fxStrobeFrame = null
-        fxStrobeOn = false
         fxStrobeNextNs = 0L
         if (fxStrobeHz <= 0f) {
+            fxStrobeOn = false
             updateFxCurtains()
             return
         }
+        // 按下第一帧就点亮：先同步落亮帧再挂帧回调，避免起手多闪一帧暗的画面
+        fxStrobeOn = true
+        updateFxCurtains()
         val callback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 if (fxStrobeHz <= 0f || fxStrobeFrame !== this) return
                 val halfNs = (500_000_000.0 / fxStrobeHz).toLong().coerceIn(10_000_000L, 500_000_000L)
-                if (fxStrobeNextNs == 0L) fxStrobeNextNs = frameTimeNanos
-                if (frameTimeNanos >= fxStrobeNextNs) {
+                if (fxStrobeNextNs == 0L) {
+                    // 亮帧维持一整个半周期，首次翻暗落在半周期之后
+                    fxStrobeNextNs = frameTimeNanos + halfNs
+                } else if (frameTimeNanos >= fxStrobeNextNs) {
                     fxStrobeNextNs += halfNs
                     // 落后超过两个半周期（卡顿）就贴回当前帧，避免补翻出一串爆闪
                     if (frameTimeNanos - fxStrobeNextNs > halfNs) fxStrobeNextNs = frameTimeNanos + halfNs
