@@ -16,6 +16,10 @@
     <!-- HDMI IN 采集：CX3588 的 HDMI IN（hdmirx）由 Rockchip 相机 HAL 暴露成 LENS_FACING_EXTERNAL 外接相机，
          打开它需要 CAMERA。门店镜像有 root，应用用 su -c pm grant 静默授予；没有 root 才弹系统框。 -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 开机或被厂商抢走桌面后的自愈：Android 10+ 从后台起 Activity 默认被拦，持有悬浮窗授权是唯一
+         不带 root 也能起屏的豁免口（本应用从不开 TYPE_APPLICATION_OVERLAY 窗口，只为这条豁免）。
+         装机流程：adb shell appops set com.xvj.app SYSTEM_ALERT_WINDOW allow（重启存活）。 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- 【A-15】退出到桌面要先找到"别的 HOME"。Android 11+ 的包可见性会把没声明的查询过滤成
          只剩自己：targetSdk 34 又没 QUERY_ALL_PACKAGES 时，queryIntentActivities(MAIN/HOME)
