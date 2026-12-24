@@ -140,6 +140,11 @@ class HdmiCapture(context: Context, private val log: (msg: String, level: String
         scheduleRestart()
     }
 
+    /** 点歌窗边缘羽化参数：随窗口配置实时更新，不用重建窗口/重开采集 */
+    fun setFeather(winId: String, f: HdmiFeather) = handler.post {
+        renderer.setWindowFeather(winId, f)
+    }
+
     /** 权限刚拿到 / 配置刚变：没有会话就再开一轮 */
     fun retryNow() = handler.post {
         retryAttempt = 0

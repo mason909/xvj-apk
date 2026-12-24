@@ -297,6 +297,8 @@ class MainActivity : AppCompatActivity() {
     private val windowContentSigs = mutableMapOf<String, String>()
     /** HDMI 窗口的占位文字（无信号/待授权提示），出流且有信号时隐藏；winId -> label */
     private val hdmiLabels = mutableMapOf<String, TextView>()
+    /** winId -> 点歌窗边缘羽化参数（主窗与跨段副本各记一份；seed 按主窗 id 派生，跨段花纹对齐） */
+    private val hdmiFeathers = mutableMapOf<String, HdmiFeather>()
     /** HDMI IN 采集管线；第一次有 HDMI 窗口才建（没有 HDMI 的现场不占相机线程） */
     private var hdmiCapture: HdmiCapture? = null
     /** 相机权限只主动要一次：HOME 应用的系统弹窗会盖住整屏，能 root 静默授权就不弹 */
@@ -6482,6 +6484,7 @@ class MainActivity : AppCompatActivity() {
         windowContentSigs.clear()
         windowNames.clear()
         windowConfigForOverlay.clear()
+        hdmiFeathers.clear()
 
         // 低内存自愈（拆窗后、建窗前）：每轮全量重建都会在 codec2/rkvdec 侧留下内核 dma-buf 且不归还，
         // 连续改结构能把 4GB 的板子从 1GB 可用一路顶到 100MB 级，再往下就是 adbd 只握手不响应的死机。
@@ -6884,6 +6887,8 @@ class MainActivity : AppCompatActivity() {
      * 窗口内容签名：type/folderId/color/inputIndex/follow 任一变化即视为结构变化（需重建播放器）。
      * follow 必须在里面：勾选/取消"跟随墙板"会改变这一窗该播哪一格，
      * 不进签名就会走成 live 轻推（只改几何），画面停在旧文件夹上看不出来。
+     * 羽化（feather/featherRough/featherSpeckle）刻意不进签名：那是渲染参数，由 applyLiveWindowUpdate
+     * 原地推给 GL 渲染器，不重建窗口/不重开采集 Surface。
      */
     private fun contentSignature(c: JSONObject): String =
         c.optString("type", "SCENE_A").uppercase() + "|" + c.optString("folderId", "") +
@@ -6949,6 +6954,7 @@ class MainActivity : AppCompatActivity() {
             videoSurfaces[winId]?.winJson = w
             windowNames[winId] = w.optString("name", "")
             windowConfigForOverlay[winId] = w
+            applyHdmiFeather(winId, w)
             // 跨段副本跟着主窗一起刷几何/透明度/亮度/取景（副本 JSON 由主窗现算，带 _band 定位本段）
             if (multiBand) {
                 val primary = bandOfWindow(w)
@@ -6959,7 +6965,10 @@ class MainActivity : AppCompatActivity() {
                     videoSurfaces[rk]?.winJson = rw
                     windowNames[rk] = w.optString("name", "")
                     windowConfigForOverlay[rk] = rw
-                    (windowViews[rk] as? FrameLayout)?.let { applyWindowLook(it, rw) }
+                    (windowViews[rk] as? FrameLayout)?.let {
+                        applyWindowLook(it, rw)
+                        applyHdmiFeather(rk, rw)
+                    }
                 }
             }
             if (winShareGroup.containsKey(winId)) continue
@@ -7975,14 +7984,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 解析点歌窗羽化参数（window.content 字段）：
+     * feather=羽化宽度占窗口短边百分比（0 或缺省=关闭，满屏窗就靠它关掉；上限 30 防整窗吃掉）；
+     * featherRough/featherSpeckle=0..100（缺省 60/40）；seed 按主窗 id 派生成固定值，跨段副本沿用同一 seed。
+     */
+    private fun hdmiFeatherOf(winId: String, content: JSONObject): HdmiFeather {
+        val widthPct = content.optDouble("feather", 0.0).toFloat()
+        if (!widthPct.isFinite() || widthPct <= 0f) return HdmiFeather.NONE
+        val roughPct = content.optDouble("featherRough", 60.0).toFloat()
+        val specklePct = content.optDouble("featherSpeckle", 40.0).toFloat()
+        val rough = (if (roughPct.isFinite()) roughPct else 60f) / 100f
+        val speckle = (if (specklePct.isFinite()) specklePct else 40f) / 100f
+        val seed = ((spanBaseWinId(winId).hashCode() and 0x7fffffff) % 997).toFloat()
+        return HdmiFeather(
+            width = widthPct.coerceIn(0f, 30f) / 100f,
+            rough = rough.coerceIn(0f, 1f),
+            speckle = speckle.coerceIn(0f, 1f),
+            seed = seed
+        )
+    }
+
+    /** 实时推羽化参数到 GL 渲染器，并把内层容器底色在「黑底/透明」间切（feather=0 保持原黑底） */
+    private fun applyHdmiFeather(winId: String, w: JSONObject) {
+        val content = w.optJSONObject("content") ?: return
+        if (!content.optString("type", "").equals("HDMI", ignoreCase = true)) return
+        val f = hdmiFeatherOf(winId, content)
+        hdmiFeathers[winId] = f
+        hdmiCapture?.setFeather(winId, f)
+        val outer = windowViews[winId] as? FrameLayout ?: return
+        val inner = outer.getChildAt(0) as? FrameLayout ?: return
+        inner.setBackgroundColor(if (f.width > 0f) Color.TRANSPARENT else Color.BLACK)
+    }
+
+    /**
      * HDMI 输入窗口：一块 TextureView 直接吃 [HdmiCapture] 的相机流（取景/旋转/镜像与视频窗同一套矩阵），
      * 外加一层占位文字 —— 没权限、没信号、正在接入时屏上看得见原因，而不是一片黑。
      * 台架 CX3588 的 HDMI IN 在固件里被相机 HAL 报成外接相机，这一路就是走它，不需要厂商私有库。
      */
     private fun createHdmiView(winId: String, w: JSONObject, content: JSONObject): View {
         val inputIdx = content.optInt("inputIndex", 0)
-        val container = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        val textureView = TextureView(this)
+        val feather = hdmiFeatherOf(winId, content)
+        hdmiFeathers[winId] = feather
+        // 羽化开着时内层要透明（边缘 alpha 之外透出下层画面）；关着保持黑底，与原行为一致
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(if (feather.width > 0f) Color.TRANSPARENT else Color.BLACK)
+        }
+        // isOpaque=false：让 SurfaceTexture 的 alpha 通道参与 HWUI 合成（底下的场景/图片才透得出来）
+        val textureView = TextureView(this).apply { isOpaque = false }
         container.addView(textureView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val label = TextView(this).apply {
@@ -8006,7 +8054,9 @@ class MainActivity : AppCompatActivity() {
                 if (width > 0 && height > 0) st.setDefaultBufferSize(width, height)
                 val surf = Surface(st)
                 attached = surf
-                hdmi().attach(winId, surf)
+                val cap = hdmi()
+                cap.setFeather(winId, hdmiFeathers[winId] ?: HdmiFeather.NONE)
+                cap.attach(winId, surf)
                 ensureHdmiPermission()
                 refreshHdmiLabels()
             }
@@ -8930,6 +8980,7 @@ class MainActivity : AppCompatActivity() {
         windowContentSigs.clear()
         windowNames.clear()
         windowConfigForOverlay.clear()
+        hdmiFeathers.clear()
         // 窗口都没了，LOGO 层也就没有落点（各块根一起暂停解码，播放器实例留着等重建复用）
         for (st in bands) hideLogoLayer(st.logo)
         // 窗口没了，窗口正中那些面板一并摘掉；状态文字退回整屏居中面板（退出到桌面时就是它）
