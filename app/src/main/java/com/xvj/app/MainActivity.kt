@@ -470,19 +470,29 @@ class MainActivity : AppCompatActivity() {
      * 派对点歌（song_play/song_control，契约见 docs/control-actions.md §6）：
      * 一只带音频专用播放器（buildExoPlayer(withAudio=true)，落在 xvj-audio 线程，#348 防线），队列连播。
      * 31~35 = 五大板块曲库（MTV/前场/中场/后场/定制），夹内按扩展名定画面：视频挂 MV 层、音频只出声。
-     * 线程口径：container/surfaceView 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
+     * 线程口径：container/videoSurface 只在主线程读写；player 由 xvj-audio 线程负责建与放（置空在主线程，
      * 靠 token + 引用比对作废在途回调）；active/fileName/进度快照跨线程，全部 @Volatile。
      */
     private class KaraokeState {
         /**
          * 某一路输出上的点歌窗 MV 画布与镜像播放器：主路（0）是带声音的正路，
          * 其余各路（1..）各起一只静音镜像跟主路队列/播放头对齐（2026-12-10 约定「MTV 只在点歌窗里播」）；
-         * 主线程只读写 container/surfaceView，player 由 xvj-audio 线程建与放（同主路口径）。
+         * 主线程只读写 container/videoSurface/gl，player 由 xvj-audio 线程建与放（同主路口径）。
          */
         class MirrorSlot {
             var container: FrameLayout? = null
-            /** MV 的独立硬件画布：SurfaceFlinger 直接合成，不再让整窗 HWUI 每帧重绘这块画布（冷启动首帧慢的根） */
-            @Volatile var surfaceView: SurfaceView? = null
+            /**
+             * 这一路 MV 的画面承载凭据：SurfaceView（羽化关，SurfaceFlinger 直接合成、冷启动首帧快）
+             * 或 MvGlRenderer（点歌窗开了羽化，走同一套毛边着色器画到 TextureView）。
+             * 摘层时按它比对，防误摘换档后新挂的层。
+             */
+            @Volatile var sink: Any? = null
+            /** 羽化开/关换档时记一笔：旧画面摘干净后按新路径重挂这一层（主线程） */
+            var pendingPathSwitch: Boolean = false
+            /** 羽化路上的 GL 渲染器（SurfaceView 快路时为 null，主线程读写） */
+            var gl: MvGlRenderer? = null
+            /** 开了羽化但 GL 起不来、已回退 SurfaceView：记下别再反复换档重试（主线程） */
+            var glFallback: Boolean = false
             /** 画布当前那块 Surface：holder 给的生命周期，不归我们 release；xvj-audio 线程按它挂播放器 */
             @Volatile var videoSurface: Surface? = null
             @Volatile var player: ExoPlayer? = null
@@ -493,9 +503,9 @@ class MainActivity : AppCompatActivity() {
         var container: FrameLayout?
             get() = mirrors[0].container
             set(v) { mirrors[0].container = v }
-        var surfaceView: SurfaceView?
-            get() = mirrors[0].surfaceView
-            set(v) { mirrors[0].surfaceView = v }
+        var sink: Any?
+            get() = mirrors[0].sink
+            set(v) { mirrors[0].sink = v }
         var videoSurface: Surface?
             get() = mirrors[0].videoSurface
             set(v) { mirrors[0].videoSurface = v }
@@ -10835,7 +10845,7 @@ class MainActivity : AppCompatActivity() {
      * 两档用尽仍未出帧只记一次账，真出帧时 onKaraokeFrameRendered 把档位翻回 0。
      */
     private fun healKaraokeStall(p: ExoPlayer) {
-        if (!karaoke.videoOn || karaoke.surfaceView == null || !p.isPlaying) return
+        if (!karaoke.videoOn || karaoke.sink == null || !p.isPlaying) return
         val now = SystemClock.elapsedRealtime()
         val stalled = now - karaoke.frameAt
         if (stalled < (if (karaoke.frameSeen) KARAOKE_STALL_MS else KARAOKE_FIRST_FRAME_MS)) {
@@ -10857,9 +10867,9 @@ class MainActivity : AppCompatActivity() {
             p.seekTo(p.currentPosition)
             logToFile("MV 定格 ${stalled}ms：关键帧重解自愈", "WARN", "PLAYBACK", "SONG")
         } else {
-            // holder 只能在主线程碰：先回主线程取 Surface，再把重挂转回 xvj-audio（播放器线程）
+            // Surface 只能在主线程取：先回主线程取当前画面承载的 Surface，再把重挂转回 xvj-audio（播放器线程）
             runOnUiThread {
-                val s = karaoke.surfaceView?.holder?.surface
+                val s = karaoke.videoSurface
                 if (s == null || !s.isValid) return@runOnUiThread
                 karaokeHandler.post {
                     if (karaoke.player !== p) return@post
@@ -10920,27 +10930,79 @@ class MainActivity : AppCompatActivity() {
                 continue
             }
             val slot = karaoke.mirrors[b]
+            val feather = karaokeBandFeather(root)
+            val wantGl = feather.width > 0f
+            if (!wantGl) slot.glFallback = false
+            // 点歌窗羽化开/关 = MV 承载换档（SurfaceView 直通 ↔ GL 着色器）：
+            // 先把播放器从旧画面松下来、等摘干净再按新路径重挂，别在两块画布之间硬切
+            if (slot.container != null && (slot.gl != null) != wantGl && !(wantGl && slot.glFallback)) {
+                if (!slot.pendingPathSwitch) {
+                    slot.pendingPathSwitch = true
+                    if (b == 0) detachKaraokeLayerSafely() else detachKaraokeMirrorSafely(b)
+                }
+                continue
+            }
             val container = slot.container?.takeIf { it.parent === root } ?: run {
                 if (b == 0) detachKaraokeLayer() else detachKaraokeMirror(b)
-                // 挖洞按视图层级发生：比这层先画的素材窗在包络内被清空，比它后画的频闪/黑布/黑幕照常压在上面
-                // —— 与 restackFxLayers 的顺序天然对齐。媒体叠层位（media overlay）保证它盖过 PlayerView 这类默认底层的 SurfaceView。
-                val sv = newKaraokeSurfaceView(b)
-                val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
-                c.addView(sv, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                root.addView(c, FrameLayout.LayoutParams(box[2], box[3]).apply {
-                    leftMargin = box[0]
-                    topMargin = box[1]
-                    gravity = Gravity.TOP or Gravity.START
-                })
-                slot.container = c
-                slot.surfaceView = sv
-                c
+                createKaraokeLayerView(b, root, box, feather)
             }
+            // 同一路上羽化参数变了：原地推给 GL 渲染器，下一帧就是新的毛边
+            slot.gl?.setFeather(feather)
             applyLayerBox(container, box)
             if (b > 0) karaokeHandler.post { syncKaraokeMirror() }
         }
         restackFxLayers()
+    }
+
+    /**
+     * 一块根上 MV 层的羽化参数：取该根上可见点歌窗（HDMI 窗）里第一扇配了羽化的，沿用它的参数；
+     * 没有可见点歌窗或羽化都关着 → NONE（MV 仍走 SurfaceView 直通快路）。
+     */
+    private fun karaokeBandFeather(root: FrameLayout): HdmiFeather {
+        for ((winId, view) in windowViews) {
+            if (view.parent !== root || !isHdmiWindow(winId) || view.visibility != View.VISIBLE) continue
+            val f = hdmiFeathers[winId] ?: continue
+            if (f.width > 0f) return f
+        }
+        return HdmiFeather.NONE
+    }
+
+    /**
+     * 新建某一路 MV 容器并挂到根上：点歌窗开了羽化走 GL 着色器（TextureView 可透明，
+     * 渲染器起不来回退 SurfaceView 直通，宁可没羽化不能没画面）；没开羽化照旧 SurfaceView 快路。
+     */
+    private fun createKaraokeLayerView(band: Int, root: FrameLayout, box: IntArray, feather: HdmiFeather): FrameLayout {
+        val slot = karaoke.mirrors[band]
+        val mask = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        // 挖洞按视图层级发生：比这层先画的素材窗在包络内被清空，比它后画的频闪/黑布/黑幕照常压在上面
+        // —— 与 restackFxLayers 的顺序天然对齐。媒体叠层位（media overlay）保证它盖过 PlayerView 这类默认底层的 SurfaceView。
+        val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
+        val pair = if (feather.width > 0f) newKaraokeGlSink(band, feather) else null
+        if (pair != null) {
+            c.addView(pair.first, mask)
+            slot.gl = pair.second
+            slot.sink = pair.second
+            slot.glFallback = false
+        } else {
+            if (feather.width > 0f) {
+                logToFile("MV 羽化：GL 渲染器起不来，回退 SurfaceView 直通（这一场没有毛边）", "WARN", "PLAYBACK", "SONG")
+            }
+            val sv = newKaraokeSurfaceView(band)
+            c.addView(sv, mask)
+            slot.gl = null
+            slot.sink = sv
+            slot.glFallback = feather.width > 0f
+        }
+        root.addView(c, FrameLayout.LayoutParams(box[2], box[3]).apply {
+            leftMargin = box[0]
+            topMargin = box[1]
+            gravity = Gravity.TOP or Gravity.START
+        })
+        slot.container = c
+        // GL 路渲染器已同步就绪：把输入面记上并让在播的播放器挂上来（与 surfaceCreated 同一条口子）
+        slot.gl?.inputSurface?.let { karaokeSinkReady(band, it) }
+        return c
     }
 
     /**
@@ -11011,40 +11073,84 @@ class MainActivity : AppCompatActivity() {
         holder.setFixedSize(1920, 1080)
         holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
-                if (band > 0) {
-                    karaoke.mirrors[band].videoSurface = h.surface
-                    karaokeHandler.post { syncKaraokeMirror() }
-                    return
-                }
-                karaoke.frameAt = SystemClock.elapsedRealtime()
-                karaoke.frameSeen = false
-                karaoke.healStep = 0
-                val s = h.surface
-                karaoke.videoSurface = s
-                val p = karaoke.player ?: return
-                karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(s) }
+                karaokeSinkReady(band, h.surface)
             }
 
             override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
             override fun surfaceDestroyed(h: SurfaceHolder) {
-                if (band > 0) {
-                    karaokeMirrorSurfaceGone(band, h.surface)
-                    return
-                }
-                if (karaoke.videoSurface === h.surface) karaoke.videoSurface = null
-                val p = karaoke.player ?: return
-                karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
+                karaokeSinkGone(band, h.surface)
             }
         })
     }
 
-    /** 某一路镜像的 Surface 没了：先记空再让镜像播放器松手（xvj-audio 线程） */
-    private fun karaokeMirrorSurfaceGone(band: Int, s: Surface) {
+    /**
+     * 点歌窗开了羽化时的 MV 画面承载（单路）：TextureView（非不透明）+ MvGlRenderer。
+     * 渲染器起不来返回 null，调用方回退 SurfaceView 老路（宁可没羽化，不能没画面）。
+     */
+    private fun newKaraokeGlSink(band: Int, feather: HdmiFeather): Pair<TextureView, MvGlRenderer>? {
+        val gl = MvGlRenderer("点歌窗 MV ${band}") { msg, level -> logToFile(msg, level, "PLAYBACK", "SONG") }
+        gl.setFeather(feather)
+        if (!gl.start()) {
+            gl.shutdown()
+            return null
+        }
+        val tv = TextureView(this).apply { isOpaque = false }
+        var attached: Surface? = null
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                // 这块 Surface 是 GL 渲染器的输出目标，缓冲尺寸跟视图走；输入源尺寸由 MvGl 自己那块 SurfaceTexture 管
+                if (width > 0 && height > 0) st.setDefaultBufferSize(width, height)
+                val s = Surface(st)
+                attached = s
+                gl.attachOutput(s)
+            }
+
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                // 编辑器里拖动点歌窗：输出缓冲必须跟着变，否则 GL 只画出旧尺寸一块
+                if (width > 0 && height > 0) st.setDefaultBufferSize(width, height)
+            }
+
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                attached?.let { gl.detachOutput(it) }
+                attached = null
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        return tv to gl
+    }
+
+    /**
+     * 某一路 MV 的画面面就绪（主/副屏共用；SurfaceHolder 回调与 GL 渲染器就绪都汇到这里）：
+     * 记下 Surface，并把在播的播放器挂上来（主路带声音、副路镜像各挂各的）。
+     */
+    private fun karaokeSinkReady(band: Int, s: Surface) {
+        val slot = karaoke.mirrors[band]
+        slot.videoSurface = s
+        if (band > 0) {
+            karaokeHandler.post { syncKaraokeMirror() }
+            return
+        }
+        karaoke.frameAt = SystemClock.elapsedRealtime()
+        karaoke.frameSeen = false
+        karaoke.healStep = 0
+        val p = karaoke.player ?: return
+        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(s) }
+    }
+
+    /** 某一路 MV 的画面面没了（主/副屏共用）：先记空，再让对应播放器松手（xvj-audio 线程） */
+    private fun karaokeSinkGone(band: Int, s: Surface) {
         val slot = karaoke.mirrors.getOrNull(band) ?: return
         if (slot.videoSurface === s) slot.videoSurface = null
-        val m = slot.player ?: return
-        karaokeHandler.post { if (karaoke.mirrors[band].player === m) m.setVideoSurface(null) }
+        if (band > 0) {
+            val m = slot.player ?: return
+            karaokeHandler.post { if (karaoke.mirrors[band].player === m) m.setVideoSurface(null) }
+            return
+        }
+        val p = karaoke.player ?: return
+        karaokeHandler.post { if (karaoke.player === p) p.setVideoSurface(null) }
     }
 
     /**
@@ -11055,7 +11161,7 @@ class MainActivity : AppCompatActivity() {
         val p = karaoke.player
         for (b in 1 until MAX_BANDS) {
             val slot = karaoke.mirrors[b]
-            if (slot.surfaceView == null) {
+            if (slot.sink == null) {
                 releaseKaraokeMirror(b)
             } else if (p != null && p.mediaItemCount > 0) {
                 val m = slot.player ?: buildExoPlayer().also { slot.player = it }
@@ -11097,7 +11203,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun detachKaraokeLayerSafely() {
         val p = karaoke.player
-        val sv = karaoke.surfaceView
+        val sv = karaoke.sink
         if (p == null || sv == null) {
             detachKaraokeLayer()
             return
@@ -11108,24 +11214,27 @@ class MainActivity : AppCompatActivity() {
             karaokeHandler.post {
                 runOnUiThread {
                     // 摘层与重挂可能交错（换曲/重建）：只摘当初那块，别误摘新挂的层
-                    if (karaoke.surfaceView === sv) detachKaraokeLayer()
+                    if (karaoke.sink === sv) detachKaraokeLayer()
                 }
             }
         }
     }
 
     private fun detachKaraokeLayer() {
-        karaoke.surfaceView = null
-        karaoke.videoSurface = null
+        releaseKaraokeSink(0)
         karaoke.container?.let { ((it.parent as? ViewGroup) ?: flSurface)?.removeView(it) }
         karaoke.container = null
+        if (karaoke.mirrors[0].pendingPathSwitch) {
+            karaoke.mirrors[0].pendingPathSwitch = false
+            reattachKaraokeAfterPathSwitch()
+        }
     }
 
     /** 摘某一路镜像层（主线程）：与主层同一套「先松 Surface、等落地再摘视图」的次序 */
     private fun detachKaraokeMirrorSafely(band: Int) {
         val slot = karaoke.mirrors.getOrNull(band) ?: return
         val m = slot.player
-        val sv = slot.surfaceView
+        val sv = slot.sink
         if (m == null || sv == null) {
             detachKaraokeMirror(band)
             return
@@ -11134,7 +11243,7 @@ class MainActivity : AppCompatActivity() {
             if (karaoke.mirrors[band].player === m) m.setVideoSurface(null)
             karaokeHandler.post {
                 runOnUiThread {
-                    if (karaoke.mirrors[band].surfaceView === sv) detachKaraokeMirror(band)
+                    if (karaoke.mirrors[band].sink === sv) detachKaraokeMirror(band)
                 }
             }
         }
@@ -11142,14 +11251,42 @@ class MainActivity : AppCompatActivity() {
 
     private fun detachKaraokeMirror(band: Int) {
         val slot = karaoke.mirrors.getOrNull(band) ?: return
-        slot.surfaceView = null
-        slot.videoSurface = null
-        slot.surfaceBound = null
+        releaseKaraokeSink(band)
         slot.container?.let { ((it.parent as? ViewGroup) ?: bandRoot(band))?.removeView(it) }
         slot.container = null
         val m = slot.player
         slot.player = null
         if (m != null) karaokeHandler.post { runCatching { m.setVideoSurface(null); m.release() } }
+        if (slot.pendingPathSwitch) {
+            slot.pendingPathSwitch = false
+            reattachKaraokeAfterPathSwitch()
+        }
+    }
+
+    /**
+     * 摘某一路画面承载：GL 路径先让播放器松开输入面，再回收渲染器线程/EGL；
+     * SurfaceView 快路那由视图销毁的回调自己收（holder 给的 Surface 不归我们 release）。
+     */
+    private fun releaseKaraokeSink(band: Int) {
+        val slot = karaoke.mirrors.getOrNull(band) ?: return
+        val gl = slot.gl
+        slot.gl = null
+        slot.glFallback = false
+        slot.sink = null
+        slot.videoSurface = null
+        slot.surfaceBound = null
+        if (gl != null) {
+            gl.inputSurface?.let { karaokeSinkGone(band, it) }
+            // 排在 setVideoSurface(null) 之后：播放器先松手，再释放 SurfaceTexture/EGL
+            karaokeHandler.post { gl.shutdown() }
+        }
+    }
+
+    /** 羽化路径换档摘干净后按新路径重挂（延到下一拍，别在摘层调用栈里递归 attach） */
+    private fun reattachKaraokeAfterPathSwitch() {
+        Handler(Looper.getMainLooper()).post {
+            if (karaoke.active && karaoke.videoOn) attachKaraokeLayer(true)
+        }
     }
 
     /** PAD 点歌起播（主线程）：按 PAD 的队列序入队后全部播放器调用转 xvj-audio 线程落地，成功才回执 */
