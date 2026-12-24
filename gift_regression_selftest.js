@@ -92,18 +92,19 @@ test('窗口轻量更新、重建和点歌显隐都会重排礼物', () => {
   assert.match(method('applyHdmiVisibility'), /refreshGiftLayout\(scenes\)/);
 });
 
-test('副屏断开时释放副屏礼物，重新接入可按活动文件补起', () => {
-  assert.match(method('dismissAuxPresentation'), /stopGiftOn\(auxRoot, giftAux\)/);
-  assert.match(method('resumeGiftRoots'), /giftMain\.file \?: giftAux\.file/);
-  assert.match(method('resumeGiftRoots'), /if \(giftAux\.player == null\) startGiftOn\(auxRoot, giftAux, file, scenes\)/);
+test('任一路断开时释放该路礼物，重新接入可按活动文件补起', () => {
+  assert.match(method('dismissBand'), /stopGiftOn\(st\.root, st\.gift\)/);
+  assert.match(method('dismissAuxPresentation'), /dismissBand\(1\)/);
+  assert.match(method('resumeGiftRoots'), /bands\.firstNotNullOfOrNull \{ it\.gift\.file \}/);
+  assert.match(method('resumeGiftRoots'), /if \(st\.gift\.player == null\) startGiftOn\(bandRoot\(b\), st\.gift, file, scenes\)/);
   assert.match(main, /var file: File\? = null/);
 });
 
 test('颜色层在礼物下方，白频闪与黑幕仍在礼物上方', () => {
-  const color = stack.indexOf('fxColorMain?.bringToFront()');
-  const gift = stack.indexOf('giftMain.container?.bringToFront()');
-  const strobe = stack.indexOf('fxStrobeMain?.bringToFront()');
-  const curtain = stack.indexOf('fxCurtainMain?.bringToFront()');
+  const color = stack.indexOf('bands[b].fxColor?.bringToFront()');
+  const gift = stack.indexOf('bands[b].gift.container?.bringToFront()');
+  const strobe = stack.indexOf('bands[b].fxStrobe?.bringToFront()');
+  const curtain = stack.indexOf('bands[b].fxCurtain?.bringToFront()');
   assert.ok(color >= 0 && gift > color && strobe > gift && curtain > strobe);
 });
 
@@ -171,8 +172,7 @@ test('换片后旧监听与旧看门狗按 token 作废', () => {
 test('起播不再先全清礼物层，只收掉起不来（没有素材窗）的那块', () => {
   const startGift = method('startGift');
   assert.doesNotMatch(startGift, /^\s*stopAllGifts\(\)/);
-  assert.match(startGift, /if \(!main && giftMain\.player != null\) stopGiftOn\(flSurface, giftMain\)/);
-  assert.match(startGift, /if \(!aux && giftAux\.player != null\) stopGiftOn\(auxRoot, giftAux\)/);
+  assert.match(startGift, /for \(b in 0 until n\) \{[\s\S]*?val ok = startGiftOn\(root, st\.gift, file\)[\s\S]*?if \(!ok && st\.gift\.player != null\) stopGiftOn\(root, st\.gift\)/);
 });
 
 test('音频分路：默认仍全无声，派对曲库播放器落 xvj-audio 独立线程（#348 防线）', () => {

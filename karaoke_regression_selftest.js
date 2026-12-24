@@ -100,7 +100,7 @@ test('MV 层按扩展名挂：视频出画面、音频只出声；有点歌窗�
   assert.match(attach, /val boxes = karaokeWindowBoxes\(\)/);
   assert.match(attach, /envelopeOf\(giftWindowMembers\(mainRoot, appliedScenes\)\)/);
   assert.match(attach, /tag = KARAOKE_TAG/);
-  assert.match(attach, /mainRoot\.addView\(c,/);
+  assert.match(attach, /root\.addView\(c,/);
   assert.match(main, /private fun isKaraokeVideo\(name: String\): Boolean = name\.substringAfterLast\('\.', ""\)\.lowercase\(\) in VIDEO_EXTS/);
   // 起播按这一支的扩展名定画面，换曲时也照样翻
   assert.match(startSong, /karaoke\.videoOn = isKaraokeVideo\(queue\[idx\]\.name\)[\s\S]*attachKaraokeLayer\(karaoke\.videoOn\)/);
@@ -112,27 +112,26 @@ test('MTV 只认点歌窗（2026-12-10 老板口径）：可见 HDMI 窗包络�
   assert.match(windowBoxes, /if \(view\.parent !== root \|\| !isHdmiWindow\(winId\)\) continue/);
   assert.match(windowBoxes, /if \(view\.visibility != View\.VISIBLE\) continue/);
   assert.match(windowBoxes, /return if \(!configured\) null else boxes/);
-  assert.match(attach, /mainBox = boxes\.firstOrNull \{ it\.first === mainRoot \}\?\.second/);
-  assert.match(attach, /auxBox = auxRoot\?\.let \{ r -> boxes\.firstOrNull \{ it\.first === r \}\?\.second \}/);
-  assert.match(attach, /if \(mainBox == null && auxBox == null\) \{[\s\S]*?detachKaraokeLayerSafely\(\)[\s\S]*?detachKaraokeAuxLayerSafely\(\)[\s\S]*?return/);
+  assert.match(attach, /for \(\(b, r\) in bandRoots\(\)\) \{[\s\S]*?boxes\.firstOrNull \{ it\.first === r \}\?\.second\?\.let \{ bandBoxes\[b\] = it \}/);
+  assert.match(attach, /if \(bandBoxes\.isEmpty\(\)\) \{[\s\S]*?detachKaraokeLayerSafely\(\)[\s\S]*?detachKaraokeMirrorSafely\(b\)[\s\S]*?return/);
 });
 
-test('副屏点歌窗镜像：静音独立播放器跟主路队列/播放头对账，收播一并释放', () => {
-  assert.match(mirror, /if \(karaoke\.auxSurfaceView == null\) \{\s*\n\s*releaseKaraokeMirror\(\)/);
-  assert.match(mirror, /val m = karaoke\.auxPlayer \?: buildExoPlayer\(\)\.also \{ karaoke\.auxPlayer = it \}/);
+test('各段点歌窗镜像：静音独立播放器跟主路队列/播放头对账，收播一并释放', () => {
+  assert.match(mirror, /if \(slot\.surfaceView == null\) \{\s*\n\s*releaseKaraokeMirror\(b\)/);
+  assert.match(mirror, /val m = slot\.player \?: buildExoPlayer\(\)\.also \{ slot\.player = it \}/);
   assert.match(mirror, /KARAOKE_MIRROR_DRIFT_MS/);
   assert.match(mirror, /m\.playWhenReady = p\.playWhenReady/);
   assert.match(main, /private const val KARAOKE_MIRROR_DRIFT_MS = 700L/);
   assert.match(tick, /syncKaraokeMirror\(\)/);
-  assert.match(stop, /detachKaraokeAuxLayer\(\)/);
-  assert.match(main, /private fun detachKaraokeAuxLayerSafely\(\)/);
-  assert.match(main, /karaoke\.auxContainer\?\.bringToFront\(\)/);
+  assert.match(stop, /for \(b in 1 until MAX_BANDS\) detachKaraokeMirror\(b\)/);
+  assert.match(main, /private fun detachKaraokeMirrorSafely\(band: Int\)/);
+  assert.match(main, /for \(b in 0 until n\) karaoke\.mirrors\[b\]\.container\?\.bringToFront\(\)/);
 });
 
 test('层级：点歌层在礼物之上、频闪亮帧之下（黑幕始终压得住）', () => {
-  const giftAt = stack.indexOf('giftAux.container?.bringToFront()');
-  const karaAt = stack.indexOf('karaoke.container?.bringToFront()');
-  const strobeAt = stack.indexOf('fxStrobeMain?.bringToFront()');
+  const giftAt = stack.indexOf('bands[b].gift.container?.bringToFront()');
+  const karaAt = stack.indexOf('karaoke.mirrors[b].container?.bringToFront()');
+  const strobeAt = stack.indexOf('bands[b].fxStrobe?.bringToFront()');
   assert.ok(giftAt >= 0 && karaAt > giftAt && strobeAt > karaAt, 'restackFxLayers 里 karaoke 顺序不对');
 });
 

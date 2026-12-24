@@ -37,7 +37,7 @@ const reviewed = {
   createVideoWindowView: '整屏重建路径先释放全部窗播放器；原地刷新不重建',
   startHdmiMaterialLayers: '同层换源复用（连点不开新解码器），关窗才 releaseHdmiLayer',
   startGiftOn: '同根同层复用解码器（cachedPlayer 快路），停止走 stopGiftOn 释放',
-  syncKaraokeMirror: 'auxPlayer ?: buildExoPlayer()，收播 releaseKaraokeMirror 释放',
+  syncKaraokeMirror: '每路镜像 slot.player ?: buildExoPlayer()，收播/摘层与 Surface 丢失走 releaseKaraokeMirror 释放',
   startSong: 'karaoke.player ?: buildExoPlayer(withAudio=true)，收播在 xvj-audio 线程释放',
 };
 
@@ -99,7 +99,7 @@ test('礼物层保留复用快路：同层换片只换源，不另建解码器',
 
 test('点歌主路与副屏镜像都走单实例复用 + 显式释放', () => {
   assert.match(source, /val p = karaoke\.player \?: buildExoPlayer\(withAudio = true\)/);
-  assert.match(source, /val m = karaoke\.auxPlayer \?: buildExoPlayer\(\)\.also \{ karaoke\.auxPlayer = it \}/);
+  assert.match(source, /val m = slot\.player \?: buildExoPlayer\(\)\.also \{ slot\.player = it \}/);
   const release = source.slice(source.indexOf('private fun releaseKaraokeMirror('));
   assert.match(release.slice(0, 400), /m\.release\(\)/, '镜像收播必须释放');
 });

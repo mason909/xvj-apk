@@ -31,8 +31,10 @@ const body = method('updateFxCurtains')
   .replace(/\bmaxOf\(/g, 'Math.max(')
   .replace(/\b(\d+)f\b/g, '$1')
   .replace(/\bif \(([^)]*)\) ([^\n]+?) else ([^\n]+)/g, '(($1) ? ($2) : ($3))')
+  .replace(/for \(b in 0 until outputBandCount\)/g, 'for (let b = 0; b < 3; b++)')
+  .replace(/\bbandRoot\(b\)/g, 'this.bandRoot(b)')
   .replace(/\b(flSurface|auxRoot|aux2Root|applyFxStrobe|applyFxCurtain|panelBlackoutOn|fxBlackout|fxStrobeHz|fxStrobeOn|strobeFlashArgb|effectiveStrobeCode)\b/g, 'this.$1');
-assert.doesNotMatch(body, /\bif\b|\bval\b|\bmaxOf\b|\d+f\b/);
+assert.doesNotMatch(body, /\bif\b|\bval\b|\bmaxOf\b|\d+f\b|\buntil\b/);
 const update = new Function(`return function() {${body}};`)();
 
 let checks = 0;
@@ -48,6 +50,7 @@ function render(overrides = {}) {
     flSurface: 'main',
     auxRoot: 'aux',
     aux2Root: 'aux2',
+    bandRoot(b) { return [this.flSurface, this.auxRoot, this.aux2Root][b]; },
     panelBlackoutOn: false,
     fxBlackout: 0,
     fxStrobeHz: 8,
@@ -119,25 +122,28 @@ test('释放频闪回到独立黑场基线', () => {
   assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0, 0, 0]);
 });
 
-test('主副屏各有一份白色层与黑色层，重建重放清空副屏旧引用', () => {
-  assert.match(source, /private var fxStrobeMain: View\? = null/);
-  assert.match(source, /private var fxStrobeAux: View\? = null/);
-  assert.match(source, /private var fxCurtainMain: View\? = null/);
-  assert.match(source, /private var fxCurtainAux: View\? = null/);
+test('每段各有一份白色层与黑色层，收屏清空该段旧引用，重建重放后重排', () => {
+  assert.match(source, /private val bands = Array\(MAX_BANDS\) \{ BandState\(\) \}/);
+  for (const field of ['panelBlackout', 'fxColor', 'fxStrobe', 'fxCurtain']) {
+    assert.match(source, new RegExp(`var ${field}: View\\? = null`));
+  }
+  const dismiss = method('dismissBand');
+  assert.match(dismiss, /st\.panelBlackout = null/);
+  assert.match(dismiss, /st\.fxStrobe = null/);
+  assert.match(dismiss, /st\.fxCurtain = null/);
+  assert.match(dismiss, /st\.fxColor = null/);
+  assert.match(method('dismissAuxPresentation'), /dismissBand\(1\)/);
   assert.match(method('applyFxStrobe'), /setBackgroundColor\(argb\)/);
   assert.match(method('applyFxStrobe'), /if \(v\.tag != argb\)/);
   assert.match(method('applyFxStrobe'), /ViewGroup\.LayoutParams\.MATCH_PARENT/);
   assert.match(method('applyFxCurtain'), /setBackgroundColor\(Color\.BLACK\)/);
-  const dismiss = method('dismissAuxPresentation');
-  assert.match(dismiss, /fxStrobeAux = null/);
-  assert.match(dismiss, /fxCurtainAux = null/);
   assert.match(source, /fx\.onWindowsRebuilt\(\)\s+restackFxLayers\(\)/);
 });
 
 test('层级保持白色频闪在黑色幕布之下', () => {
   const stack = method('restackFxLayers');
-  const white = stack.indexOf('fxStrobeMain?.bringToFront()');
-  const black = stack.indexOf('fxCurtainMain?.bringToFront()');
+  const white = stack.indexOf('bands[b].fxStrobe?.bringToFront()');
+  const black = stack.indexOf('bands[b].fxCurtain?.bringToFront()');
   assert.ok(white >= 0 && black > white);
   assert.match(method('applyFxStrobe'), /v\.bringToFront\(\)/);
   assert.match(method('applyFxCurtain'), /v\.bringToFront\(\)/);
@@ -198,14 +204,13 @@ test('Android 12 以下才保留整屏纯色回退，原色清除效果', () => 
   assert.match(layers, /if \(Build\.VERSION\.SDK_INT >= 31\)[\s\S]*?return\s*\}\s*if \(argb == 0\) return/);
   assert.match(layers, /v\.setBackgroundColor\(argb\)/);
   assert.match(method('applyLinearBurnEffect'), /if \(argb == 0\) null else/);
-  assert.match(method('restackFxLayers'), /fxColorMain\?\.bringToFront\(\)\s*fxColorAux\?\.bringToFront\(\)\s*giftMain\.container\?\.bringToFront\(\)/);
+  assert.match(method('restackFxLayers'), /for \(b in 0 until n\) bands\[b\]\.fxColor\?\.bringToFront\(\)\s*for \(b in 0 until n\) bands\[b\]\.gift\.container\?\.bringToFront\(\)/);
 });
 
 test('原色与黑白不生成彩色覆盖，黑白仍只对素材去色', () => {
   const color = method('applyFxColor');
   assert.match(color, /val mono = fxColorCode == FxColor\.MONO\.code/);
-  assert.match(color, /applyMonoEffect\(flSurface, mono\)/);
-  assert.match(color, /applyMonoEffect\(auxRoot, mono\)/);
+  assert.match(color, /for \(b in 0 until outputBandCount\) \{[\s\S]*?val root = bandRoot\(b\) \?: continue[\s\S]*?applyMonoEffect\(root, mono\)/);
   assert.doesNotMatch(color, /FxColor\.(?:ORIGINAL|MONO)\.code ->/);
   assert.match(color, /else -> 0/);
 });
