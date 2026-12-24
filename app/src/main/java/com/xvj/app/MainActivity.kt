@@ -7195,7 +7195,7 @@ class MainActivity : AppCompatActivity() {
         }
         refreshShareGroup(folderId)
         val bandLabel = if (band <= 0) "" else if (band == 1) "[副屏] " else "[输出${band + 1}] "
-        logToFile("同格 $folderId $bandLabel共享解码：${ids.size} 扇窗只起 1 路播放器" +
+        logToFile("同格 $folderId ${bandLabel}共享解码：${ids.size} 扇窗只起 1 路播放器" +
             "（基准 $leaderId，成员 ${ids.joinToString("、")}）", "INFO", "WINDOW", "CREATE")
     }
 
