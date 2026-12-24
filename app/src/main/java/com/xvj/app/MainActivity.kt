@@ -787,6 +787,8 @@ class MainActivity : AppCompatActivity() {
      */
     private val onDemandFiles = mutableMapOf<String, String>()
     private var materialWindowSyncTick: Runnable? = null
+    /** 跨段窗口副本对账 tick（1s 一跳，只在存在副本时跑）：副本与主副本播放头对齐 */
+    private var spanSyncTick: Runnable? = null
     /**
      * folderKey -> 同格共享解码单元（任务 #175）：以前这一格挂几扇窗就起几路解码，
      * 交接延迟与凝滞按窗数线性放大（6 扇实测散差 3.5s），而解出来的画面是一模一样的。
@@ -816,6 +818,10 @@ class MainActivity : AppCompatActivity() {
         private const val HDMI_MATERIAL_DRIFT_MS = 500L
         /** 多扇素材窗同播一只片时的漂移容忍：1s 对账超过这个差值就把落后的窗拖回基准窗播放头 */
         private const val MATERIAL_WINDOW_DRIFT_MS = 200L
+        /** 跨段窗口各段副本与主副本的漂移容忍：1s 对账超过这个差值就拖回主副本播放头 */
+        private const val SPAN_REPLICA_DRIFT_MS = 200L
+        /** 跨段副本键的分隔标记：主副本沿用原 winId，其余各段副本键为 "<winId>#b<段号>" */
+        private const val SPAN_REPLICA_SEP = "#b"
         /** 派对不冷场：队列见底就从头重放；同一窗口内连续见底超过上限才认账收播（坏清单防空转） */
         private const val KARAOKE_REVIVE_WINDOW_MS = 60_000L
         private const val KARAOKE_REVIVE_MAX = 3
@@ -1619,6 +1625,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         for (winId in windowViews.keys) {
+            // 跨段副本不单独挂运维面板：面板只在主窗那一段显示
+            if (isSpanReplicaKey(winId)) continue
             val g = overlayGeomOf(winId) ?: continue
             // 面板跟窗口同一块根：副屏窗口的面板要挂在 Presentation 里，坐标才和窗口同一套
             val anchor = windowViews[winId]?.parent as? FrameLayout ?: root
@@ -3059,6 +3067,10 @@ class MainActivity : AppCompatActivity() {
         }
         val from = player.currentMediaItemIndex
         player.seekToNextMediaItem()
+        // 跨段副本同步推下一支，不然要等 1s 对账 tick 才跟上
+        for (rk in spanReplicaKeysOf(leaderWinId)) {
+            windowPlayers[rk]?.seekToNextMediaItem()
+        }
         logToFile("${noun}触发 → 文件夹 $folderId 下一支：第 ${from + 1}/${player.mediaItemCount} 只 → 第 ${player.currentMediaItemIndex + 1} 只",
             "INFO", cat, "NEXT")
     }
@@ -3389,6 +3401,8 @@ class MainActivity : AppCompatActivity() {
                 // PAD 按它整表校准（键 = 幕/窗口，值 = 夹/文件名）。
                 val wins = org.json.JSONArray()
                 for ((winId, vs) in videoSurfaces) {
+                    // 跨段副本不上报：心跳只报配置里的窗，副本跟着主窗在播同一格
+                    if (isSpanReplicaKey(winId)) continue
                     val folder = vs.folderKey
                     if (folder.isEmpty()) continue
                     val file = windowPlayers[winId]?.currentMediaItem
@@ -6565,7 +6579,7 @@ class MainActivity : AppCompatActivity() {
             // 所以每一段各分各的组：同一格在几段各有一组，每段那几扇同格只起一路
             val videoPlan = livePlan.filter { isVideoContentType(it.content) && it.folderId != null }
             val groupsByBand: Map<Int, Map<String, List<PlanWindow>>> = (0 until MAX_BANDS).associateWith { b ->
-                videoPlan.filter { bandOfWindow(it.win) == b }
+                videoPlan.filter { bandOfWindow(it.win) == b && spanBands(it.win).size <= 1 }
                     .groupBy { it.folderId!! }
                     .filterValues { it.size >= 2 }
             }
@@ -6674,7 +6688,7 @@ class MainActivity : AppCompatActivity() {
         val videoPlan = plan.filter { isVideoContentType(it.content) && it.folderId != null }
         fun desiredFor(b: Int): Map<String, Set<String>> {
             if (bandRoot(b) == null) return emptyMap()
-            return videoPlan.filter { bandOfWindow(it.win) == b }
+            return videoPlan.filter { bandOfWindow(it.win) == b && spanBands(it.win).size <= 1 }
                 .groupBy { it.folderId!! }.filterValues { it.size >= 2 }
                 .mapValues { entry -> entry.value.map { it.winId }.toSet() }
         }
@@ -6935,47 +6949,22 @@ class MainActivity : AppCompatActivity() {
             videoSurfaces[winId]?.winJson = w
             windowNames[winId] = w.optString("name", "")
             windowConfigForOverlay[winId] = w
+            // 跨段副本跟着主窗一起刷几何/透明度/亮度/取景（副本 JSON 由主窗现算，带 _band 定位本段）
+            if (multiBand) {
+                val primary = bandOfWindow(w)
+                for (b in spanBands(w)) {
+                    if (b == primary) continue
+                    val rk = spanReplicaKey(winId, b)
+                    val rw = replicaWinJson(w, b)
+                    videoSurfaces[rk]?.winJson = rw
+                    windowNames[rk] = w.optString("name", "")
+                    windowConfigForOverlay[rk] = rw
+                    (windowViews[rk] as? FrameLayout)?.let { applyWindowLook(it, rw) }
+                }
+            }
             if (winShareGroup.containsKey(winId)) continue
             val c = windowViews[winId] as? FrameLayout ?: continue
-
-            val (x, y, wd, ht) = windowGeom(w)
-            val p = c.layoutParams as? FrameLayout.LayoutParams ?: continue
-            if (p.leftMargin != x || p.topMargin != y || p.width != wd || p.height != ht) {
-                p.leftMargin = x
-                p.topMargin = y
-                p.width = wd
-                p.height = ht
-                c.layoutParams = p
-            }
-
-            c.alpha = w.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f)
-
-            val effB = (w.optDouble("brightness", 1.0).toFloat() * w.optDouble("_masterB", 1.0).toFloat()).coerceIn(0f, 1f)
-            var dim: View? = null
-            for (i in 0 until c.childCount) {
-                val ch = c.getChildAt(i)
-                if (ch.tag == DIM_TAG) { dim = ch; break }
-            }
-            if (effB < 1f) {
-                if (dim == null) {
-                    val d = DitherDimView(this).apply {
-                        setBrightness(effB)
-                        tag = DIM_TAG
-                    }
-                    c.addView(d, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-                } else {
-                    (dim as DitherDimView).setBrightness(effB)
-                }
-            } else {
-                dim?.let { c.removeView(it) }
-            }
-
-            // 布局稳定后重算截取/旋转/镜像矩阵（取景与 90°/270° 预缩放都依赖视图实际尺寸）；
-            // 尺寸仍为 0 时由 applyTransformWhenReady 挂一次性布局监听补做。
-            val cv = c.getChildAt(0)
-            if (cv != null) c.post {
-                applyTransformWhenReady(cv, w)
-            }
+            applyWindowLook(c, w)
         }
         // 共享解码组按全组最新几何重排画面（并集矩形 + 每扇窗自己的矩形）；各段根一起
         for (fk in shareGroupTables().flatMap { it.keys }.toSet()) refreshShareGroup(fk)
@@ -6990,6 +6979,48 @@ class MainActivity : AppCompatActivity() {
         refreshGiftLayout(scenes)
         Log.d(TAG, "applyLiveWindowUpdate: 轻量应用 ${desired.size} 个窗口")
         return true
+    }
+
+    /** 按窗口配置原地刷一扇窗的几何/透明度/亮度/取景（主窗与跨段副本共用；共享组成员不走这里） */
+    private fun applyWindowLook(c: FrameLayout, w: JSONObject) {
+        val (x, y, wd, ht) = windowGeom(w)
+        val p = c.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (p.leftMargin != x || p.topMargin != y || p.width != wd || p.height != ht) {
+            p.leftMargin = x
+            p.topMargin = y
+            p.width = wd
+            p.height = ht
+            c.layoutParams = p
+        }
+
+        c.alpha = w.optDouble("opacity", 1.0).toFloat().coerceIn(0f, 1f)
+
+        val effB = (w.optDouble("brightness", 1.0).toFloat() * w.optDouble("_masterB", 1.0).toFloat()).coerceIn(0f, 1f)
+        var dim: View? = null
+        for (i in 0 until c.childCount) {
+            val ch = c.getChildAt(i)
+            if (ch.tag == DIM_TAG) { dim = ch; break }
+        }
+        if (effB < 1f) {
+            if (dim == null) {
+                val d = DitherDimView(this).apply {
+                    setBrightness(effB)
+                    tag = DIM_TAG
+                }
+                c.addView(d, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            } else {
+                (dim as DitherDimView).setBrightness(effB)
+            }
+        } else {
+            dim?.let { c.removeView(it) }
+        }
+
+        // 布局稳定后重算截取/旋转/镜像矩阵（取景与 90°/270° 预缩放都依赖视图实际尺寸）；
+        // 尺寸仍为 0 时由 applyTransformWhenReady 挂一次性布局监听补做。
+        val cv = c.getChildAt(0)
+        if (cv != null) c.post {
+            applyTransformWhenReady(cv, w)
+        }
     }
 
     /**
@@ -7021,7 +7052,7 @@ class MainActivity : AppCompatActivity() {
         for ((winId, view) in windowViews) {
             // HDMI 窗的身份直接看内容签名（"HDMI|…"），不另记一份集合 —— 重建清账时不会漏删漏建
             if (windowContentSigs[winId]?.startsWith("HDMI|") != true) continue
-            val mine = winModes[winId] ?: 1
+            val mine = winModes[spanBaseWinId(winId)] ?: 1
             val show = showAll || (wantMode > 0 && mine == wantMode)
             val want = if (show) View.VISIBLE else View.GONE
             if (view.visibility == want) continue
@@ -7036,7 +7067,7 @@ class MainActivity : AppCompatActivity() {
         refreshGiftLayout(scenes)
     }
 
-    /** 创建单个窗口视图并挂到它所属那一路的根上 */
+    /** 创建单个窗口视图并挂到它所属那一路的根上；多路档跨段窗按相交段各起一份渲染副本 */
     private fun createWindowView(winId: String, w: JSONObject) {
         logToFile("开始创建窗口: id=$winId", "INFO", "WINDOW", "CREATE")
         // 挂到哪块根由窗口归属决定：多路档按段（可能缺屏），老口径副屏窗进 Presentation，其余在主根（见 rootForWindow）
@@ -7054,6 +7085,26 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        mountWindowView(winId, w, root)
+        if (!multiBand) return
+        // 跨段窗：除主段以外每个相交段各挂一份整窗尺寸的副本，按该段偏移摆放，由屏根裁出本段切片
+        val primary = bandOfWindow(w)
+        for (b in spanBands(w)) {
+            if (b == primary) continue
+            val rRoot = bandRoot(b)
+            if (rRoot == null) {
+                logToFile("窗口 $winId 跨到输出${b + 1} 段，但该段暂无屏幕，这一段暂不渲染", "WARN", "WINDOW", "CREATE")
+                continue
+            }
+            val rk = spanReplicaKey(winId, b)
+            val rw = replicaWinJson(w, b)
+            logToFile("窗口 $winId 跨段 → 输出${b + 1} 段副本 $rk", "INFO", "WINDOW", "SPAN")
+            mountWindowView(rk, rw, rRoot)
+        }
+    }
+
+    /** 把一扇窗（主副本或跨段副本）的视图挂到指定屏根上：整窗尺寸按本段条带偏移摆放，越界部分由屏根裁掉 */
+    private fun mountWindowView(winId: String, w: JSONObject, root: FrameLayout) {
         // 分辨率适配 + 几何夹取见 windowGeom（分母是这间房的输出基准，编辑器画布同一把尺）
         val (x, y, width, height) = windowGeom(w)
 
@@ -7440,11 +7491,66 @@ class MainActivity : AppCompatActivity() {
     /** 这扇窗按设计口径归哪一段：多路档按窗口中心 x 落在第几段，整扇归那一路；其余档走老口径（1=副屏带） */
     private fun bandOfWindow(w: JSONObject): Int {
         if (multiBand) {
+            // 跨段窗口在其余各段各有一份渲染副本，副本用 _band 钉死自己挂哪一段（不进云端配置）
+            if (w.has("_band")) return w.optInt("_band", 0).coerceIn(0, MAX_BANDS - 1)
             val n = bandCount.coerceAtLeast(1)
             val center = w.optInt("x", 0) + w.optInt("width", designW) / 2
             return ((center.toLong() * n) / designW).toInt().coerceIn(0, n - 1)
         }
         return if (auxDesigned(w)) 1 else 0
+    }
+
+    /**
+     * 一扇窗横跨哪几段（多路档）：按窗口矩形与各段条带的横向交集算，主段（中心所在段）排第一。
+     * 非多路档恒为单段 [bandOfWindow(w)]。跨段窗在每一段各起一份「整窗尺寸、按该段偏移裁切」的渲染副本，
+     * 屏根 clipChildren 负责裁掉越界部分，画面在段边界处 CONTINUOUS 拼接。
+     */
+    private fun spanBands(w: JSONObject): List<Int> {
+        val primary = bandOfWindow(w)
+        if (!multiBand) return listOf(primary)
+        val n = bandCount.coerceIn(1, MAX_BANDS)
+        val left = w.optInt("x", 0)
+        val right = left + w.optInt("width", designW).coerceAtLeast(1)
+        val out = ArrayList<Int>()
+        out.add(primary)
+        for (b in 0 until n) {
+            if (b == primary) continue
+            val strip = bandStrip(b)
+            val sL = strip[0]
+            val sR = sL + strip[2]
+            if (minOf(right, sR) > maxOf(left, sL)) out.add(b)
+        }
+        return out
+    }
+
+    private fun isSpanReplicaKey(id: String): Boolean {
+        val at = id.lastIndexOf(SPAN_REPLICA_SEP)
+        return at > 0 && id.substring(at + SPAN_REPLICA_SEP.length).toIntOrNull() != null
+    }
+
+    private fun spanReplicaKey(winId: String, band: Int): String = "$winId$SPAN_REPLICA_SEP$band"
+
+    private fun spanBaseWinId(id: String): String {
+        if (!isSpanReplicaKey(id)) return id
+        return id.substring(0, id.lastIndexOf(SPAN_REPLICA_SEP))
+    }
+
+    /** 跨段副本的窗口 JSON：深拷原窗口并钉上目标段，几何仍按整窗尺寸算，靠该段条带偏移自然裁出本段切片 */
+    private fun replicaWinJson(w: JSONObject, band: Int): JSONObject =
+        JSONObject(w.toString()).apply { put("_band", band) }
+
+    /** 一扇主窗此刻真挂在屏上的副本键（不含主键本身）；非跨段窗恒为空 */
+    private fun spanReplicaKeysOf(winId: String): List<String> {
+        if (isSpanReplicaKey(winId) || !multiBand) return emptyList()
+        val w = videoSurfaces[winId]?.winJson ?: windowConfigForOverlay[winId] ?: return emptyList()
+        val primary = bandOfWindow(w)
+        val out = ArrayList<String>()
+        for (b in spanBands(w)) {
+            if (b == primary) continue
+            val rk = spanReplicaKey(winId, b)
+            if (windowPlayers.containsKey(rk)) out.add(rk)
+        }
+        return out
     }
 
     private fun bandRoot(band: Int): FrameLayout? = when {
@@ -7532,6 +7638,26 @@ class MainActivity : AppCompatActivity() {
         for ((winId, w) in windows) {
             val v = windowViews[winId] ?: continue
             if (v.parent !== rootForWindow(w)) return true
+            if (!multiBand) continue
+            val primary = bandOfWindow(w)
+            val wantBands = spanBands(w).filter { it != primary }
+            for (b in wantBands) {
+                val rk = spanReplicaKey(winId, b)
+                val rRoot = bandRoot(b)
+                val rv = windowViews[rk]
+                if (rRoot == null) {
+                    if (rv != null) return true
+                } else if (rv == null || rv.parent !== rRoot) {
+                    return true
+                }
+            }
+            // 旧配置留下的副本（这次不再跨那段了）也算结构变化，交给整屏重建清掉
+            val prefix = "$winId$SPAN_REPLICA_SEP"
+            for (k in windowViews.keys) {
+                if (!k.startsWith(prefix)) continue
+                val b = k.substring(prefix.length).toIntOrNull() ?: continue
+                if (b !in wantBands) return true
+            }
         }
         return false
     }
@@ -8173,6 +8299,12 @@ class MainActivity : AppCompatActivity() {
      */
     private fun playFolderInWindow(winId: String, folderId: String, scenes: JSONObject? = appliedScenes) {
         logToFile("开始播放窗口: winId=$winId, folderId=$folderId", "INFO", "PLAYBACK", "START")
+        // 跨段副本不单独拉清单：交给主窗起播，主窗顺手把各段副本一起对齐
+        if (isSpanReplicaKey(winId)) {
+            val base = spanBaseWinId(winId)
+            if (windowPlayers.containsKey(base)) playFolderInWindow(base, folderId, scenes)
+            return
+        }
         val grp = winShareGroup[winId]
         if (grp != null && grp.leaderId != winId) {
             // 共享组的跟随窗：画面跟着基准那一路解码走，这里只把自己的账记上
@@ -8266,6 +8398,49 @@ class MainActivity : AppCompatActivity() {
         logToFile("窗口 $winId 开始播放 $folderId (${videos.size}个视频，${if (ps.shuffle) "随机" else "顺序"}循环" +
             (if (clock != null) "，沿用本格位置 第${clock.index + 1}/${playlist.size}只 @${clock.positionMs}ms"
              else "，从头起播") + ")", "INFO", "PLAYBACK", "START")
+        mirrorFolderToReplicas(winId, folderId, playlist, ps, clock)
+    }
+
+    /** 跨段副本跟着主窗换清单：同一份 playlist、同一把位置基准；清单对不上才重新 setMediaItems */
+    private fun mirrorFolderToReplicas(
+        winId: String, folderId: String, playlist: List<MediaItem>, ps: PlaySettings, clock: RotationClock?
+    ) {
+        val keys = spanReplicaKeysOf(winId)
+        if (keys.isEmpty()) return
+        val repeat = when {
+            fxLoopOn -> Player.REPEAT_MODE_ONE
+            loopPlay -> Player.REPEAT_MODE_ALL
+            else -> Player.REPEAT_MODE_OFF
+        }
+        val primary = windowPlayers[winId]
+        for (rk in keys) {
+            val rp = windowPlayers[rk] ?: continue
+            videoSurfaces[rk]?.let {
+                it.settings = ps
+                it.folderKey = folderId
+            }
+            onDemandFolders.remove(rk)
+            onDemandFiles.remove(rk)
+            val cur = (0 until rp.mediaItemCount).map { rp.getMediaItemAt(it) }
+            val same = sameItems(cur, playlist)
+            if (!same) {
+                if (clock != null) rp.setMediaItems(playlist, clock.index.coerceIn(0, playlist.size - 1), clock.positionMs)
+                else rp.setMediaItems(playlist)
+            }
+            // 只有主窗出声：副本静音，避免两路解码器叠音
+            rp.volume = 0f
+            rp.repeatMode = repeat
+            rp.setPlaybackSpeed(fxSpeedRate)
+            if (!same) rp.prepare()
+            if (primary != null) {
+                rp.playWhenReady = primary.playWhenReady
+                if (!same && primary.mediaItemCount > 0) {
+                    rp.seekTo(primary.currentMediaItemIndex, primary.currentPosition)
+                }
+            }
+            logToFile("跨段副本 $rk 跟随主窗 $winId 换清单（$folderId，${playlist.size}只）", "INFO", "PLAYBACK", "SPAN")
+        }
+        ensureSpanSyncTick()
     }
 
     // ================= 同一格内容的窗口共用一份清单、一把位置基准 =================
@@ -8453,6 +8628,8 @@ class MainActivity : AppCompatActivity() {
             val p = windowPlayers[st.winId]
             if (p != null) {
                 p.seekTo(0)
+                // 跨段副本一起回开头，不然要等 1s 对账 tick 才跟上
+                for (rk in spanReplicaKeysOf(st.winId)) windowPlayers[rk]?.seekTo(0)
                 logToFile("试播重播（同一只，解码器不重配）: $folderId/$filename", "INFO", "PLAYBACK", "PREVIEW")
                 previewStatusText("试播重播：$filename")
                 return
@@ -8515,7 +8692,7 @@ class MainActivity : AppCompatActivity() {
      */
     private fun previewTarget(folderId: String, winIds: List<String>): String? {
         videoSurfaces.keys.firstOrNull {
-            windowPlayers.containsKey(it) && videoSurfaces[it]?.folderKey == folderId
+            !isSpanReplicaKey(it) && windowPlayers.containsKey(it) && videoSurfaces[it]?.folderKey == folderId
         }?.let { return it }
         val named = winIds.filter { windowPlayers.containsKey(it) }
         val scene = sceneOfFolder(folderId) ?: return named.firstOrNull()   // 无前缀的 id 认不出归属，不拦
@@ -8589,6 +8766,16 @@ class MainActivity : AppCompatActivity() {
         player.repeatMode = Player.REPEAT_MODE_OFF
         player.playWhenReady = true
         player.prepare()
+        // 跨段副本跟着一起进试播：同一只片子、同样 OFF/从头/播放，归还也一起回
+        for (rk in spanReplicaKeysOf(winId)) {
+            val rp = windowPlayers[rk] ?: continue
+            rp.setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
+            rp.seekTo(0)
+            rp.volume = 0f
+            rp.repeatMode = Player.REPEAT_MODE_OFF
+            rp.playWhenReady = true
+            rp.prepare()
+        }
 
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
@@ -8675,6 +8862,16 @@ class MainActivity : AppCompatActivity() {
         player.repeatMode = st.repeatMode
         player.prepare()
         player.playWhenReady = st.playWhenReady
+        // 跨段副本按同一份快照回正片
+        for (rk in spanReplicaKeysOf(st.winId)) {
+            val rp = windowPlayers[rk] ?: continue
+            if (st.items.isEmpty()) rp.setMediaItems(st.items)
+            else rp.setMediaItems(st.items, st.itemIndex, st.positionMs)
+            rp.repeatMode = st.repeatMode
+            rp.volume = 0f
+            rp.prepare()
+            rp.playWhenReady = st.playWhenReady
+        }
         // 报的是"回到了哪儿"：第几只/共几只 + 毫秒。现场说"画面跳错了"时，这一行就是全部依据。
         val panels = winShareGroup[st.winId]?.members?.size ?: 1
         logToFile("试播结束（$reason）：$panels 扇窗同步回到正片 " +
@@ -9448,7 +9645,7 @@ class MainActivity : AppCompatActivity() {
         val all = mutableListOf<Pair<String, Pair<String, String>>>()
         for (root in bandRoots().map { it.second }.distinct()) {
             for (winId in videoSurfaces.keys
-                    .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) }
+                    .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) && !isSpanReplicaKey(it) }
                     .sorted()) {
                 val keys = targetKeysOf(winId) ?: continue
                 val grp = winShareGroup[winId]
@@ -9521,7 +9718,7 @@ class MainActivity : AppCompatActivity() {
                 // 原先每屏只挑一扇，被叠住/另一幕的窗全部漏切。
                 // 共享组的跟随窗没有播放器，由基准窗那一路代记账（playMaterialIn 里写）。
                 val picks = videoSurfaces.keys
-                    .filter { windowPlayers.containsKey(it) }
+                    .filter { windowPlayers.containsKey(it) && !isSpanReplicaKey(it) }
                     .sorted()
                     .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
                 if (picks.isEmpty()) {
@@ -9559,7 +9756,7 @@ class MainActivity : AppCompatActivity() {
             }
             val secondKey = number?.let { sceneFolderKey("B", it) }
             val picks = videoSurfaces.keys
-                .filter { windowPlayers.containsKey(it) }
+                .filter { windowPlayers.containsKey(it) && !isSpanReplicaKey(it) }
                 .sorted()
                 .filter { winId -> winShareGroup[winId]?.let { it.leaderId == winId } ?: true }
             if (picks.isEmpty()) {
@@ -9618,7 +9815,7 @@ class MainActivity : AppCompatActivity() {
     /** 同目录、已有解码器的窗口里优先共享组基准，其次第一个 */
     private fun materialWindowOn(folderKey: String, root: ViewGroup): String? {
         val onFolder = videoSurfaces.entries
-            .filter { it.value.folderKey == folderKey && rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
+            .filter { it.value.folderKey == folderKey && rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) && !isSpanReplicaKey(it.key) }
             .map { it.key }.sorted()
         return onFolder.firstOrNull { winShareGroup[it]?.leaderId == it } ?: onFolder.firstOrNull()
     }
@@ -9633,7 +9830,8 @@ class MainActivity : AppCompatActivity() {
         val sceneType = if (folderKey.startsWith("B", ignoreCase = true)) "SCENE_B" else "SCENE_A"
         val onScene = videoSurfaces.keys
             .filter {
-                windowContentSigs[it]?.startsWith("$sceneType|") == true &&
+                !isSpanReplicaKey(it) &&
+                    windowContentSigs[it]?.startsWith("$sceneType|") == true &&
                     rootOfWinView(it) === root && windowPlayers.containsKey(it)
             }
             .sorted()
@@ -9644,10 +9842,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun anyPlayerWindowOn(root: ViewGroup): String? =
         videoSurfaces.entries
-            .filter { rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) }
+            .filter { rootOfWinView(it.key) === root && windowPlayers.containsKey(it.key) && !isSpanReplicaKey(it.key) }
             .map { it.key }.sorted().firstOrNull()
 
     private fun playMaterialIn(winId: String, file: File, folderKey: String, filename: String) {
+        if (isSpanReplicaKey(winId)) {
+            val base = spanBaseWinId(winId)
+            if (windowPlayers.containsKey(base)) playMaterialIn(base, file, folderKey, filename)
+            return
+        }
         val player = windowPlayers[winId] ?: return
         val screen = if (rootOfWinView(winId) === flSurface) "主屏" else "副屏"
         // 单只素材用 OFF/ONE 才能"播完停住/循环"；切面板把整格轮播换回来，自然退出点播
@@ -9667,6 +9870,20 @@ class MainActivity : AppCompatActivity() {
                 onDemandFiles[mid] = file.absolutePath
             }
         }
+        // 跨段副本同步点播：同一只片子，账记到点播格，播放头由跨段对账 tick 拉齐
+        for (rk in spanReplicaKeysOf(winId)) {
+            val rp = windowPlayers[rk] ?: continue
+            rp.repeatMode = if (fxLoopOn) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
+            rp.setMediaItems(listOf(MediaItem.fromUri(Uri.fromFile(file))))
+            rp.volume = 0f
+            rp.setPlaybackSpeed(fxSpeedRate)
+            rp.prepare()
+            rp.playWhenReady = true
+            videoSurfaces[rk]?.folderKey = folderKey
+            onDemandFolders[rk] = folderKey
+            onDemandFiles[rk] = file.absolutePath
+        }
+        if (spanReplicaKeysOf(winId).isNotEmpty()) ensureSpanSyncTick()
         logToFile("素材点播：$folderKey/$filename → 窗口 $winId（$screen）",
             "INFO", "PLAYBACK", "MATERIAL")
         ensureMaterialWindowSyncTick()
@@ -9710,6 +9927,47 @@ class MainActivity : AppCompatActivity() {
             }
         }
         materialWindowSyncTick = tick
+        mqttHandler.postDelayed(tick, 1000L)
+    }
+
+    /**
+     * 跨段副本与主窗的播放头对账（1s 一跳，只在存在副本时跑）：
+     * 副本和主窗是两只独立解码器，起播/切只/循环回绕的瞬间可能差半拍；差超过容忍就拖回主窗当前位置。
+     */
+    private fun ensureSpanSyncTick() {
+        if (spanSyncTick != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                var any = false
+                for (winId in windowViews.keys.toList()) {
+                    if (isSpanReplicaKey(winId)) continue
+                    val keys = spanReplicaKeysOf(winId)
+                    if (keys.isEmpty()) continue
+                    any = true
+                    val pp = windowPlayers[winId] ?: continue
+                    if (pp.mediaItemCount == 0) continue
+                    val idx = pp.currentMediaItemIndex
+                    val pos = pp.currentPosition
+                    for (rk in keys) {
+                        val rp = windowPlayers[rk] ?: continue
+                        if (rp.mediaItemCount == 0) continue
+                        val wrong = rp.currentMediaItemIndex != idx
+                        val drift = rp.currentPosition - pos
+                        if (wrong || kotlin.math.abs(drift) > SPAN_REPLICA_DRIFT_MS) {
+                            rp.seekTo(idx, pos)
+                            logToFile("跨段同步：副本 $rk ${if (wrong) "换了只" else "偏差 ${drift}ms"} → 拖回主窗 $winId 第${idx + 1}只 @${pos}ms", "INFO", "PLAYBACK", "SPAN")
+                        }
+                        if (rp.playWhenReady != pp.playWhenReady) rp.playWhenReady = pp.playWhenReady
+                    }
+                }
+                if (!any) {
+                    spanSyncTick = null
+                    return
+                }
+                mqttHandler.postDelayed(this, 1000L)
+            }
+        }
+        spanSyncTick = tick
         mqttHandler.postDelayed(tick, 1000L)
     }
 
@@ -9873,6 +10131,12 @@ class MainActivity : AppCompatActivity() {
         val scenes = appliedScenes ?: return hadHdmiLayers
         var restored = 0
         for (winId in onDemandFolders.keys.toList()) {
+            if (isSpanReplicaKey(winId)) {
+                // 跨段副本的点播账由主窗恢复时一并清
+                onDemandFolders.remove(winId)
+                onDemandFiles.remove(winId)
+                continue
+            }
             val folder = windowContentOf(scenes, winId)?.let { resolveWindowFolder(scenes, it, winId) }
             if (folder != null) {
                 playFolderInWindow(winId, folder, scenes)

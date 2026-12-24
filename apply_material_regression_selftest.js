@@ -38,7 +38,7 @@ function test(name, fn) {
 
 test('DJ（A30）all 口径切每块屏的每一扇素材窗（共享组只调基准那一路）', () => {
   assert.match(method, /if \(folderKey == "A30"\)/);
-  assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
+  assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) && !isSpanReplicaKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
   assert.match(method, /picks\.forEach \{ playMaterialIn\(it, file, folderKey, filename\) \}/);
   assert.ok(method.indexOf('startHdmiMaterialLayers(file, folderKey, filename)') < method.indexOf('val secondKey'),
     '点歌窗叠层只挂在 DJ 分支里');
@@ -49,8 +49,8 @@ test('素材板块（A01~A10）按幕分派：第二幕窗同号夹有素材播�
   assert.match(method, /if \(act == "B" && secondKey != null && folderHasVideos\(secondKey\)\) \{/);
   assert.match(method, /playFolderInWindow\(winId, secondKey\)/);
   assert.match(method, /\} else \{\s+playMaterialIn\(winId, file, folderKey, filename\)\s+\}/);
-  assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
-  assert.match(method, /listOfNotNull\(folderKey, secondKey\?\.takeIf \{ landedSecond \}\)/);
+  assert.match(method, /videoSurfaces\.keys\s+\.filter \{ windowPlayers\.containsKey\(it\) && !isSpanReplicaKey\(it\) \}\s+\.sorted\(\)\s+\.filter \{ winId -> winShareGroup\[winId\]\?\.let \{ it\.leaderId == winId \} \?: true \}/);
+  assert.match(method, /listOfNotNull\(folderKey, secondKey\?\.takeIf \{ landedSecond \}\)/, '素材板块按幕分派后的回显');
 });
 
 test('按幕兜底：A 幕素材落 SCENE_A 窗，开着的那扇优先、共享组基准优先', () => {
