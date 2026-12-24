@@ -143,6 +143,8 @@ package com.xvj.app
 
 import android.Manifest
 import android.app.Presentation
+import android.app.role.RoleManager
+import android.provider.Settings
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -303,6 +305,17 @@ class MainActivity : AppCompatActivity() {
     private var hdmiCapture: HdmiCapture? = null
     /** 相机权限只主动要一次：HOME 应用的系统弹窗会盖住整屏，能 root 静默授权就不弹 */
     private var hdmiPermAsked = false
+    /** 首启引导的蒙层（null = 当前没在显示）；rows 的键是 home/camera/overlay，值是（状态字, 操作钮） */
+    private var onboardView: View? = null
+    private val onboardRows = LinkedHashMap<String, Pair<TextView, TextView>>()
+    private val onboardHandler = Handler(Looper.getMainLooper())
+    /** root 静默补装机项只试一次（试过之后每次回前台只做状态刷新与弹窗判定） */
+    private var onboardRootTried = false
+    private var onboardRootBusy = false
+    private val onboardShowRunnable = Runnable {
+        if (onboardView == null && !prefs.getBoolean(KEY_ONBOARD_SKIPPED, false) &&
+            onboardingMissing().isNotEmpty()) showOnboarding()
+    }
     /**
      * folderKey（格子）-> 进行中的大屏试播（见 armPreview）。
      * 键是格子不是窗口：#175 之后一格只有一路解码，试播天然是"这一格"的事件，
@@ -852,6 +865,12 @@ class MainActivity : AppCompatActivity() {
         private val SHOT_DEVICE_ID_RE = Regex("^[0-9a-fA-F]{8,128}$")
         /** HDMI IN 采集要相机权限：申请回调的请求码（见 ensureHdmiPermission / onRequestPermissionsResult） */
         private const val REQ_HDMI_CAMERA = 0x4A31
+        /** 首启引导三个请求的请求码（见 requestOnboardHome / showOnboarding / onRequestPermissionsResult） */
+        private const val REQ_ONBOARD_HOME = 0x4A32
+        private const val REQ_ONBOARD_CAMERA = 0x4A33
+        private const val REQ_ONBOARD_OVERLAY = 0x4A34
+        /** 首启引导点过"跳过"就不再弹（剩下缺口交给装机脚本） */
+        private const val KEY_ONBOARD_SKIPPED = "onboard_skipped"
         // 订阅用的通配符主题在 connectMQTT() 里按 deviceId 拼具体路径，不再用常量
         private const val AUTH_TOPIC = "xvj/auth/response"
         // 素材缓存的 SharedPreferences key 前缀。三个前缀后面的键一律是
@@ -1123,6 +1142,8 @@ class MainActivity : AppCompatActivity() {
         startHeartbeat()
         startKeepAliveService()
         ensureDefaultHome()
+        // 首启引导：缺装机项先让 root 静默补，补不动再弹三步窗（见 maybeShowOnboarding）
+        onboardHandler.postDelayed({ maybeShowOnboarding() }, 600)
         // 重建自愈只管建窗前那一刻；风暴停了如果水位还趴在红线附近，靠它兜底（见 startLowWaterWatchdog）
         startLowWaterWatchdog()
         // DMX 断信看护：3s 收不到帧就把特效全放回基线（频闪卡死不释放是安全问题）
@@ -1148,6 +1169,243 @@ class MainActivity : AppCompatActivity() {
             logToFile("默认桌面自愈：原为 ${currentPkg ?: "未设"}，${if (r.first == 0) "已设回 XVJ" else "设置失败 code=${r.first} ${r.second}"}",
                 if (r.first == 0) "INFO" else "WARN", "WINDOW", "HOME")
         }.start()
+    }
+
+    // ===================== 首启引导：无 root 的机器靠三次点击把装机设置做完 =====================
+
+    /**
+     * 三项装机前提的缺口（空 = 齐了）：
+     * home 默认桌面决定开机自启（见 BootReceiver）；camera 喂 HDMI 点歌窗；overlay 悬浮窗授权是
+     * "被抢桌面后自己起屏"的豁免口（见 AndroidManifest 的 SYSTEM_ALERT_WINDOW）。三项都能靠
+     * root 静默补齐（[tryRootFixOnboarding]），视翰这类应用侧拿不到 root 的机器才弹引导让人点。
+     */
+    private fun onboardingMissing(): List<String> {
+        val missing = ArrayList<String>(3)
+        if (!isDefaultHomeNow()) missing.add("home")
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) missing.add("camera")
+        if (!Settings.canDrawOverlays(this)) missing.add("overlay")
+        return missing
+    }
+
+    private fun isDefaultHomeNow(): Boolean {
+        val cur = packageManager.resolveActivity(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY
+        )
+        return cur?.activityInfo?.packageName == packageName
+    }
+
+    /**
+     * 进前台/启动时调用：缺项先让 root 静默补（台架这类盒子补完就不弹框，也不闪一下）；
+     * root 补不动的才弹三步引导。已在显示就只刷新状态。
+     */
+    private fun maybeShowOnboarding() {
+        if (prefs.getBoolean(KEY_ONBOARD_SKIPPED, false)) return
+        if (onboardingMissing().isEmpty()) { dismissOnboarding(null); return }
+        if (onboardView != null) { refreshOnboarding(); return }
+        if (onboardRootBusy) return
+        // 只对 debuggable 盒子试 root：零售机型的 su 会弹授权框，装在屏上正好挡住画面
+        if ((Build.TYPE == "userdebug" || Build.TYPE == "eng") && !onboardRootTried) {
+            onboardRootTried = true
+            onboardRootBusy = true
+            Thread {
+                val fixed = tryRootFixOnboarding()
+                runOnUiThread {
+                    onboardRootBusy = false
+                    if (onboardingMissing().isEmpty()) {
+                        dismissOnboarding("root 已静默补齐装机项")
+                    } else {
+                        onboardHandler.removeCallbacks(onboardShowRunnable)
+                        onboardHandler.postDelayed(onboardShowRunnable, if (fixed) 1200L else 0L)
+                    }
+                }
+            }.start()
+            return
+        }
+        onboardShowRunnable.run()
+    }
+
+    /** root 可用时把缺项一次补齐；返回 true 表示真借 root 动过手（给系统落盘留点时间再判） */
+    private fun tryRootFixOnboarding(): Boolean {
+        if (!silentInstallReady()) return false
+        val cmds = ArrayList<String>(3)
+        if (!isDefaultHomeNow()) cmds.add("cmd package set-home-activity $packageName/.MainActivity")
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            cmds.add("pm grant $packageName android.permission.CAMERA")
+        }
+        if (!Settings.canDrawOverlays(this)) cmds.add("appops set $packageName SYSTEM_ALERT_WINDOW allow")
+        if (cmds.isEmpty()) return false
+        val r = execAsRoot(cmds.joinToString(" ; "), 6000)
+        logToFile("首启引导：root 静默补 ${cmds.size} 项 code=${r.first}",
+            if (r.first == 0) "INFO" else "WARN", "WINDOW", "HOME")
+        return true
+    }
+
+    private fun showOnboarding() {
+        if (onboardView != null) return
+        val dm = resources.displayMetrics
+        val d = dm.density
+        fun px(v: Int) = (v * d).toInt()
+        fun text(s: CharSequence, sizeSp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+            this.text = s
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+        }
+
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(228, 0, 0, 0))
+            // 吃掉落到蒙层上的触摸，别透到下面的窗口视图上
+            isClickable = true
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(34), px(26), px(34), px(22))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(26, 28, 36))
+                cornerRadius = px(18).toFloat()
+                setStroke(px(1), Color.rgb(62, 68, 84))
+            }
+        }
+        card.addView(text("XVJ 首次配置", 26f, Color.WHITE, true))
+        card.addView(text("点完三项立即生效，以后开机自动进入画面，不需要电脑。", 14f, Color.rgb(158, 164, 178)).apply {
+            setPadding(0, px(6), 0, px(14))
+        })
+
+        onboardRows.clear()
+        fun addRow(key: String, title: String, desc: String, action: String, onTap: () -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, px(12), 0, px(12))
+            }
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(text(title, 18f, Color.WHITE))
+            col.addView(text(desc, 12.5f, Color.rgb(140, 146, 160)))
+            row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+            val state = text("", 14f, Color.rgb(255, 196, 84)).apply {
+                setPadding(px(8), 0, px(12), 0)
+            }
+            val btn = text(action, 15f, Color.WHITE, true).apply {
+                setPadding(px(18), px(10), px(18), px(10))
+                background = GradientDrawable().apply {
+                    setColor(Color.rgb(58, 109, 240))
+                    cornerRadius = px(10).toFloat()
+                }
+                isClickable = true
+                setOnClickListener { onTap() }
+            }
+            row.addView(state)
+            row.addView(btn)
+            card.addView(row)
+            onboardRows[key] = Pair(state, btn)
+        }
+        addRow("home", "① 设为默认桌面", "开机自动进入 XVJ，按 HOME 键也回这里", "去设置") { requestOnboardHome() }
+        addRow("camera", "② 允许使用相机", "HDMI 点歌窗采集需要相机权限", "去授权") {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_ONBOARD_CAMERA)
+        }
+        addRow("overlay", "③ 允许后台起屏", "防止桌面被别的应用抢走后回不来", "去允许") { requestOnboardOverlay() }
+
+        val skip = text("跳过 · 稍后用装机脚本处理", 13f, Color.rgb(120, 126, 140)).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, px(16), 0, 0)
+            isClickable = true
+            setOnClickListener {
+                prefs.edit().putBoolean(KEY_ONBOARD_SKIPPED, true).apply()
+                val lacks = onboardingMissing().joinToString("/")
+                dismissOnboarding(null)
+                logToFile("首启引导：已跳过（缺 $lacks），缺口交给装机脚本", "WARN", "WINDOW", "HOME")
+                // 相机没授的话，HDMI 侧按老路（root 静默或系统框）继续要一次，别把点歌窗晾成永久黑屏
+                if (lacks.contains("camera") && hdmiCapture != null) {
+                    hdmiPermAsked = false
+                    ensureHdmiPermission()
+                }
+            }
+        }
+        card.addView(skip)
+
+        val cardW = minOf(px(760), (dm.widthPixels * 0.64f).toInt())
+        scrim.addView(card, FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        addContentView(scrim, ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        onboardView = scrim
+        logToFile("首启引导：弹窗，缺 ${onboardingMissing().joinToString("/")}", "INFO", "WINDOW", "HOME")
+        refreshOnboarding()
+    }
+
+    /** 按三项的实时状态刷新引导行；三项齐了就自动收引导 */
+    private fun refreshOnboarding() {
+        if (onboardView == null) return
+        val okColor = Color.rgb(94, 214, 140)
+        val todoColor = Color.rgb(255, 196, 84)
+        fun apply(key: String, ok: Boolean, okText: String, todoText: String) {
+            val row = onboardRows[key] ?: return
+            row.first.text = if (ok) "✓ $okText" else todoText
+            row.first.setTextColor(if (ok) okColor else todoColor)
+            row.second.visibility = if (ok) View.GONE else View.VISIBLE
+        }
+        apply("home", isDefaultHomeNow(), "已是默认桌面", "未设置")
+        apply("camera", checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED, "已授权", "未授权")
+        apply("overlay", Settings.canDrawOverlays(this), "已允许", "未允许")
+        if (onboardingMissing().isEmpty()) dismissOnboarding("三项装机设置已齐")
+    }
+
+    private fun dismissOnboarding(reason: String?) {
+        val v = onboardView
+        onboardView = null
+        onboardRows.clear()
+        if (v != null) {
+            try { (v.parent as? ViewGroup)?.removeView(v) } catch (e: Exception) {}
+            if (reason != null) logToFile("首启引导：$reason，引导关闭", "INFO", "WINDOW", "HOME")
+        }
+        // 相机可能是刚补授的：HDMI 窗口若正等权限，立刻重试并刷新占位字
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            try { hdmiCapture?.retryNow() } catch (e: Exception) {}
+        }
+        refreshHdmiLabels()
+    }
+
+    /** ① 设默认桌面：Android 10+ 走 RoleManager 系统确认框（一下点"设置"），没有就跳系统设置页 */
+    private fun requestOnboardHome() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val rm = getSystemService(RoleManager::class.java)
+            if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                try {
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_HOME), REQ_ONBOARD_HOME)
+                    return
+                } catch (e: Exception) {
+                    Log.w(TAG, "RoleManager 申请默认桌面失败: ${e.message}")
+                }
+            }
+        }
+        try {
+            startActivityForResult(Intent(Settings.ACTION_HOME_SETTINGS), REQ_ONBOARD_HOME)
+        } catch (e: Exception) {
+            try {
+                startActivityForResult(Intent(Settings.ACTION_SETTINGS), REQ_ONBOARD_HOME)
+            } catch (e2: Exception) {
+                logToFile("首启引导：打不开默认桌面设置（${e2.message}）", "WARN", "WINDOW", "HOME")
+            }
+        }
+    }
+
+    /** ③ 允许后台起屏：跳本应用的"显示在其他应用上层"页，回来后 onResume 刷新状态 */
+    private fun requestOnboardOverlay() {
+        try {
+            startActivityForResult(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+                REQ_ONBOARD_OVERLAY
+            )
+        } catch (e: Exception) {
+            try {
+                startActivityForResult(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+                    REQ_ONBOARD_OVERLAY
+                )
+            } catch (e2: Exception) {
+                logToFile("首启引导：打不开悬浮窗授权页（${e2.message}）", "WARN", "WINDOW", "HOME")
+            }
+        }
     }
 
     /**
@@ -4998,6 +5256,8 @@ class MainActivity : AppCompatActivity() {
             rebuildAfterExit(pendingReopenReason ?: "回到前台")
             pendingReopenReason = null
         }
+        // 从首启引导的授权页/系统设置页回来：按实时状态刷新（齐了自动收窗）
+        maybeShowOnboarding()
     }
 
     /**
@@ -8095,6 +8355,12 @@ class MainActivity : AppCompatActivity() {
             hdmi().retryNow()
             return
         }
+        // 首启引导还欠装机项（相机是其中一项）：交给引导统一要，HDMI 这边别叠第二个系统框
+        if (onboardView != null) return
+        if (!prefs.getBoolean(KEY_ONBOARD_SKIPPED, false) && onboardingMissing().isNotEmpty()) {
+            maybeShowOnboarding()
+            return
+        }
         if (hdmiPermAsked) return
         hdmiPermAsked = true
         Thread {
@@ -8130,6 +8396,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_ONBOARD_CAMERA) {
+            val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            logToFile("首启引导：相机权限" + if (ok) "已授予" else "被拒绝", if (ok) "INFO" else "WARN", "WINDOW", "HOME")
+            refreshOnboarding()
+            if (ok) {
+                try { hdmiCapture?.retryNow() } catch (e: Exception) {}
+                refreshHdmiLabels()
+            }
+            return
+        }
         if (requestCode != REQ_HDMI_CAMERA) return
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         logToFile("HDMI 输入：相机权限" + if (granted) "已授予" else "被拒绝，HDMI 窗口保持黑屏（可在系统设置里补授）",
