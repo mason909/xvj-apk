@@ -31,7 +31,7 @@ const body = method('updateFxCurtains')
   .replace(/\bmaxOf\(/g, 'Math.max(')
   .replace(/\b(\d+)f\b/g, '$1')
   .replace(/\bif \(([^)]*)\) ([^\n]+?) else ([^\n]+)/g, '(($1) ? ($2) : ($3))')
-  .replace(/\b(flSurface|auxRoot|applyFxStrobe|applyFxCurtain|panelBlackoutOn|fxBlackout|fxStrobeHz|fxStrobeOn|strobeFlashArgb|effectiveStrobeCode)\b/g, 'this.$1');
+  .replace(/\b(flSurface|auxRoot|aux2Root|applyFxStrobe|applyFxCurtain|panelBlackoutOn|fxBlackout|fxStrobeHz|fxStrobeOn|strobeFlashArgb|effectiveStrobeCode)\b/g, 'this.$1');
 assert.doesNotMatch(body, /\bif\b|\bval\b|\bmaxOf\b|\d+f\b/);
 const update = new Function(`return function() {${body}};`)();
 
@@ -47,6 +47,7 @@ function render(overrides = {}) {
   const state = {
     flSurface: 'main',
     auxRoot: 'aux',
+    aux2Root: 'aux2',
     panelBlackoutOn: false,
     fxBlackout: 0,
     fxStrobeHz: 8,
@@ -56,20 +57,22 @@ function render(overrides = {}) {
     fxStrobeColorCode: 0,
     effectiveStrobeCode: function () { return this.dmxHoldsStrobe ? 0 : this.fxStrobeColorCode; },
     strobeFlashArgb: function (code) { return code === 0 ? 'white' : 'code' + code; },
-    applyFxStrobe: (root, isMain, alpha, argb) => calls.push(['strobe', root, isMain, alpha, argb]),
-    applyFxCurtain: (root, isMain, alpha) => calls.push(['black', root, isMain, alpha]),
+    applyFxStrobe: (root, band, alpha, argb) => calls.push(['strobe', root, band, alpha, argb]),
+    applyFxCurtain: (root, band, alpha) => calls.push(['black', root, band, alpha]),
     ...overrides,
   };
   update.call(state);
   return calls;
 }
 
-test('频闪亮帧为不透明白色，主副屏同步', () => {
+test('频闪亮帧为不透明白色，主副屏及三路右段同步', () => {
   assert.deepEqual(render(), [
-    ['strobe', 'main', true, 1, 'white'],
-    ['strobe', 'aux', false, 1, 'white'],
-    ['black', 'main', true, 0],
-    ['black', 'aux', false, 0],
+    ['strobe', 'main', 0, 1, 'white'],
+    ['strobe', 'aux', 1, 1, 'white'],
+    ['strobe', 'aux2', 2, 1, 'white'],
+    ['black', 'main', 0, 0],
+    ['black', 'aux', 1, 0],
+    ['black', 'aux2', 2, 0],
   ]);
 });
 
@@ -84,17 +87,17 @@ test('DMX 驱动频闪时闪帧回到白，不跟随 PAD 闪色带', () => {
 
 test('频闪暗帧撤掉白色，不误按黑场基线压成透明', () => {
   const calls = render({ fxStrobeOn: false });
-  assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0]);
+  assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0, 0, 0]);
 });
 
 test('黑色黑场独立保持并压住白色频闪', () => {
   const calls = render({ fxBlackout: 0.5 });
-  assert.deepEqual(calls.map(c => c[3]), [1, 1, 0.5, 0.5]);
+  assert.deepEqual(calls.map(c => c[3]), [1, 1, 1, 0.5, 0.5, 0.5]);
 });
 
 test('墙板全关始终全黑且不闪白', () => {
   const calls = render({ panelBlackoutOn: true });
-  assert.deepEqual(calls.map(c => c[3]), [0, 0, 1, 1]);
+  assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 1, 1, 1]);
 });
 
 test('频闪按下第一帧就是亮帧：先同步点亮，第一个半周期后才翻暗', () => {
@@ -113,7 +116,7 @@ test('频闪按下第一帧就是亮帧：先同步点亮，第一个半周期�
 
 test('释放频闪回到独立黑场基线', () => {
   const calls = render({ fxStrobeHz: 0, fxStrobeOn: true });
-  assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0]);
+  assert.deepEqual(calls.map(c => c[3]), [0, 0, 0, 0, 0, 0]);
 });
 
 test('主副屏各有一份白色层与黑色层，重建重放清空副屏旧引用', () => {

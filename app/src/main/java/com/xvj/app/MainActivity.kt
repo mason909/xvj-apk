@@ -343,8 +343,8 @@ class MainActivity : AppCompatActivity() {
     private val PARTY_MATERIAL_MAX = 30
     /** 兜底窗口 ID：scenes 里两幕都没有任何窗口时，applySceneConfigs 自动建这一个整屏（基准尺寸）SCENE_A 窗口*/
     private val DEFAULT_WINDOW_ID = "win_1"
-    /** 窗口容器 FrameLayout（根视图）*/
-    private val flSurface: FrameLayout? get() = binding.root as? FrameLayout
+    /** 窗口容器 FrameLayout（根视图）：三路档由 band0 Presentation 顶替主根，其余档仍是本机主窗根 */
+    private val flSurface: FrameLayout? get() = band0Root ?: (binding.root as? FrameLayout)
     /**
      * 退出位：true = 窗口已释放、原厂桌面顶在身前，但进程、MQTT 订阅和心跳都还活着（见【A-15】）。
      * 只在内存里，故意不落 prefs：退出是营业途中的一次收摊，不是配置状态 ——
@@ -375,6 +375,19 @@ class MainActivity : AppCompatActivity() {
     /** 墙板「全关」在副屏上的盖布：与主屏 panelBlackout 同一语义、各挂各的根 */
     private var auxPanelBlackout: View? = null
 
+    // ========== 三路输出（横向大画布：一张 11520×2160 横分三段，各走一路 HDMI）==========
+    // 基准宽高比 ≥ 4.5 时启用：左段走 band0 Presentation（主根 flSurface 重定向到它）、中段走 aux、右段走 aux2。
+    // 与双屏档的关系：aux = 中段（口径不变），aux2 = 右段（与主屏/副屏同样的平行一套层），
+    // 本机外接屏不足三块时能开几段开几段，缺段上的窗口不建，等屏接入由热插拔重建补上。
+    private var band0Presentation: Presentation? = null
+    private var band0Root: FrameLayout? = null
+    private var band0DisplayKey = ""
+    private var aux2Presentation: Presentation? = null
+    private var aux2Root: FrameLayout? = null
+    private var aux2DisplayId = -1
+    private var aux2DisplayKey = ""
+    private var aux2PanelBlackout: View? = null
+
     // ========== 特效层（DMX 通道 2~7 / PAD·云端 fx 动作）==========
     // 层级（自下而上）：素材窗 < LOGO < 五色着色 < 礼物 < 频闪亮帧 < 全关黑布/特效黑幕 < 运维文字。
     // 特效只改视图/播放器状态，不落 config、不进 rev；窗口重建后按这里的账重放。
@@ -389,6 +402,7 @@ class MainActivity : AppCompatActivity() {
     private var fxColorCode = 0
     private var fxColorMain: View? = null
     private var fxColorAux: View? = null
+    private var fxColorAux2: View? = null
     private var monoEffectWarned = false
     /** 旋转累计角（度）：每 33ms 累加，释放归零；重建后从 0 起（只保频率不保相位） */
     private var fxAngleDeg = 0f
@@ -396,8 +410,10 @@ class MainActivity : AppCompatActivity() {
     private var fxStrobeOn = false
     private var fxStrobeMain: View? = null
     private var fxStrobeAux: View? = null
+    private var fxStrobeAux2: View? = null
     private var fxCurtainMain: View? = null
     private var fxCurtainAux: View? = null
+    private var fxCurtainAux2: View? = null
     private var fxStrobeFrame: Choreographer.FrameCallback? = null
     private var fxStrobeNextNs = 0L
     /** 远端特效每个通道最后落地的命令时间戳：PAD 松手停止不再等前一条回执，旧命令可能晚到 */
@@ -429,6 +445,7 @@ class MainActivity : AppCompatActivity() {
 
     private val giftMain = GiftLayer()
     private val giftAux = GiftLayer()
+    private val giftAux2 = GiftLayer()
     private val GIFT_MAX_MS = 12_000L
 
     /**
@@ -456,6 +473,12 @@ class MainActivity : AppCompatActivity() {
         @Volatile var auxPlayer: ExoPlayer? = null
         /** 镜像当前挂没挂画面（xvj-audio 线程专用）：Surface 没变就不重复 setVideoSurface */
         @Volatile var auxSurfaceBound: Surface? = null
+        /** 三路输出右段（aux2）的镜像：口径同 aux */
+        var aux2Container: FrameLayout? = null
+        @Volatile var aux2SurfaceView: SurfaceView? = null
+        @Volatile var aux2VideoSurface: Surface? = null
+        @Volatile var aux2Player: ExoPlayer? = null
+        @Volatile var aux2SurfaceBound: Surface? = null
         @Volatile var folderKey: String = ""
         /** 换代计数：收播/重新起播后旧的延迟任务与回调一律作废 */
         @Volatile var token: Int = 0
@@ -616,6 +639,7 @@ class MainActivity : AppCompatActivity() {
 
     private val logoMain = LogoLayer()
     private val logoAux = LogoLayer()
+    private val logoAux2 = LogoLayer()
     /** 解码失败自愈：最多 3 次，间隔从 2s 起指数退避（2/4/8s），连续失败就不再空转 */
     private val LOGO_RETRY_MAX = 3
     private val LOGO_RETRY_MS = 2000L
@@ -766,6 +790,8 @@ class MainActivity : AppCompatActivity() {
      * 单列一张表是为了主/副两屏同播一格时两个组能并存：键一样，合在一张表里会互相顶掉。
      */
     private val auxShareGroups = mutableMapOf<String, ShareGroup>()
+    /** 三路输出右段（aux2）根上的同格共享单元：键口径同上，单列一张以免与 aux 同键相撞 */
+    private val aux2ShareGroups = mutableMapOf<String, ShareGroup>()
     /** winId -> 它所属的共享单元：跟随窗也在这张表里（它们没有播放器，切格时靠它把账记回整组） */
     private val winShareGroup = mutableMapOf<String, ShareGroup>()
     /**
@@ -856,9 +882,9 @@ class MainActivity : AppCompatActivity() {
         /** 输出基准的缺省值 = 历史口径那份 1920×1080 设计稿（房间没设 config.output 时按它换算） */
         private const val DESIGN_W = 1920
         private const val DESIGN_H = 1080
-        /** 服务端 outputPx 的域：16~7680，越界或非整数服务端已 400，本机再挡一道写脏 prefs 的路 */
+        /** 服务端 outputPx 的域：16~11520，越界或非整数服务端已 400，本机再挡一道写脏 prefs 的路 */
         private const val DESIGN_PX_MIN = 16
-        private const val DESIGN_PX_MAX = 7680
+        private const val DESIGN_PX_MAX = 11520
         // 测试背景图卡：原始 8000×4500，入包前压成 3840×2160 JPEG（全尺寸解码要 144MB）。
         // 设备端再按 1/2 采样解，1920 宽 ≈ 8MB —— 台架 4GB 闲置内存只有几百 MB，这张图是共享位图不能省这一步。
         private const val TEST_CARD_ASSET = "testcard.jpg"
@@ -2292,12 +2318,15 @@ class MainActivity : AppCompatActivity() {
         if (cfg == null || exited || file == null) {
             hideLogoLayer(logoMain)
             hideLogoLayer(logoAux)
+            hideLogoLayer(logoAux2)
             if (cfg != null && !exited && file == null) startLogoDownload(cfg)
             return
         }
         applyLogoLayer(logoMain, buildLogoMembers(scenes, cfg, aux = false), file)
         // 副屏根不在（单屏房 / 副屏关着 / Presentation 没起来）时副屏层根本不建，成员一律算空
         applyLogoLayer(logoAux, if (auxRoot == null) emptyList() else buildLogoMembers(scenes, cfg, aux = true), file)
+        // 三路档右段（aux2）：与副屏同一口径，根不在就不建
+        applyLogoLayer(logoAux2, if (aux2Root == null) emptyList() else buildLogoMembers(scenes, cfg, aux = false, band = 2), file)
     }
 
     /** 主线程：一层（一块根）的成员落屏 —— 没成员就藏，有成员就起播并显示 */
@@ -2312,8 +2341,9 @@ class MainActivity : AppCompatActivity() {
      * （与窗口容器同一坐标系，windowGeom 已按根换算过），盒与窗口求交后再把"裁掉了多少"换算成归一化取景区，
      * 画布按 crop 采样就不会画到窗口外。
      */
-    private fun buildLogoMembers(scenes: JSONObject?, cfg: JSONObject, aux: Boolean): List<ShareCanvasView.Member> {
+    private fun buildLogoMembers(scenes: JSONObject?, cfg: JSONObject, aux: Boolean, band: Int = -1): List<ShareCanvasView.Member> {
         if (scenes == null) return emptyList()
+        val slot = if (band >= 0) band else if (aux) 1 else 0
         val wins = cfg.optJSONObject("windows") ?: return emptyList()
         val allowA = logoIdsOf(wins.optJSONArray("A"))
         val allowB = logoIdsOf(wins.optJSONArray("B"))
@@ -2323,8 +2353,8 @@ class MainActivity : AppCompatActivity() {
             if (winId !in allowA && winId !in allowB) continue
             val view = windowViews[winId] ?: continue
             if (view.visibility != View.VISIBLE) continue
-            // 一层只管自己那块根上的窗：主屏层跳过副屏带，副屏层跳过主屏
-            if (auxDesigned(w) != aux) continue
+            // 一层只管自己那块根上的窗：主屏层跳过副屏/右段，其余层各管各段
+            if (bandOfWindow(w) != slot) continue
             // 第二道闸：这一窗此刻播的那一格开了 LOGO 才出（与云端 playSettingsValue 同一条件）
             val folderKey = videoSurfaces[winId]?.folderKey?.takeIf { it.isNotEmpty() }
                 ?: resolveWindowFolder(scenes, w.optJSONObject("content") ?: JSONObject(), winId)
@@ -2404,8 +2434,12 @@ class MainActivity : AppCompatActivity() {
         applyStatusUi()
     }
 
-    /** 这一层自己那块根上的墙板黑布（盖在 LOGO 之上，两块根各自一份） */
-    private fun blackoutOf(layer: LogoLayer): View? = if (layer === logoAux) auxPanelBlackout else panelBlackout
+    /** 这一层自己那块根上的墙板黑布（盖在 LOGO 之上，各块根各自一份） */
+    private fun blackoutOf(layer: LogoLayer): View? = when {
+        layer === logoAux -> auxPanelBlackout
+        layer === logoAux2 -> aux2PanelBlackout
+        else -> panelBlackout
+    }
 
     /** 藏起 LOGO 层：视图 GONE（成员清空后画布不清屏，不藏会停在最后一帧）+ 播放器暂停省解码 */
     private fun hideLogoLayer(layer: LogoLayer) {
@@ -2417,7 +2451,11 @@ class MainActivity : AppCompatActivity() {
     /** 懒建 LOGO 画布（LumaKeyMode.LOGO 硬亮度键）与容器：1×1 占位挂在这层的根上，显隐与几何由 showLogoLayer 管 */
     private fun ensureLogoCanvas(layer: LogoLayer): ShareCanvasView? {
         layer.canvas?.let { return it }
-        val root = (if (layer === logoAux) auxRoot else flSurface) ?: return null
+        val root = (when {
+            layer === logoAux -> auxRoot
+            layer === logoAux2 -> aux2Root
+            else -> flSurface
+        }) ?: return null
         val canvas = ShareCanvasView(this, LumaKeyMode.LOGO)
         val container = FrameLayout(this).apply { visibility = View.GONE }
         container.addView(canvas, FrameLayout.LayoutParams(
@@ -2441,6 +2479,7 @@ class MainActivity : AppCompatActivity() {
         val on = prefs.getBoolean("logo_grid", false)
         applyLogoGridOf(logoMain, flSurface, on, scenes, aux = false)
         applyLogoGridOf(logoAux, auxRoot, on, scenes, aux = true)
+        applyLogoGridOf(logoAux2, aux2Root, on, scenes, aux = false, band = 2)
     }
 
     /**
@@ -2448,7 +2487,7 @@ class MainActivity : AppCompatActivity() {
      * Presentation 收摊时它的孩子一起没了，引用由 dismissAuxPresentation 清。
      */
     private fun applyLogoGridOf(layer: LogoLayer, root: FrameLayout?, on: Boolean,
-                                scenes: JSONObject?, aux: Boolean) {
+                                scenes: JSONObject?, aux: Boolean, band: Int = -1) {
         if (!on) {
             layer.gridContainer?.let { if (it.visibility != View.GONE) it.visibility = View.GONE }
             return
@@ -2461,7 +2500,7 @@ class MainActivity : AppCompatActivity() {
             root.addView(this, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         }.also { layer.gridContainer = it }
-        layer.grid?.setRects(logoGridRects(scenes, layer, aux))
+        layer.grid?.setRects(logoGridRects(scenes, layer, aux, band))
         if (container.visibility != View.VISIBLE) container.visibility = View.VISIBLE
         container.bringToFront()
         layer.container?.let { if (it.visibility == View.VISIBLE) it.bringToFront() }
@@ -2474,8 +2513,9 @@ class MainActivity : AppCompatActivity() {
      * cols/rows 取源宽高比（行固定 12、列 = 12×源宽/源高），源里的方格落屏后与 LOGO 同倍率拉伸。
      * 范围 = 当前幕 logo.windows 名单里、可见、非点歌窗（HDMI）、属于 `aux` 那块根的窗。
      */
-    private fun logoGridRects(scenes: JSONObject?, layer: LogoLayer, aux: Boolean): List<FloatArray> {
+    private fun logoGridRects(scenes: JSONObject?, layer: LogoLayer, aux: Boolean, band: Int = -1): List<FloatArray> {
         if (scenes == null) return emptyList()
+        val slot = if (band >= 0) band else if (aux) 1 else 0
         val cfg = logoJson ?: return emptyList()
         val wins = cfg.optJSONObject("windows") ?: return emptyList()
         val allowA = logoIdsOf(wins.optJSONArray("A"))
@@ -2491,7 +2531,7 @@ class MainActivity : AppCompatActivity() {
             if (winId !in allowA && winId !in allowB) continue
             if (windowContentSigs[winId]?.startsWith("HDMI|") == true) continue
             // 网格跟着自己那块根走
-            if (auxDesigned(w) != aux) continue
+            if (bandOfWindow(w) != slot) continue
             val view = windowViews[winId] ?: continue
             if (view.visibility != View.VISIBLE) continue
             val g = windowGeom(w)
@@ -2925,9 +2965,9 @@ class MainActivity : AppCompatActivity() {
         // 共享组必须整组同格才成立：成员被墙板分到不同格子（或某一格解析不出素材）时组的构成就变了，
         // 原地重排做不到（解码路数跟着变），只能回全量重建。换格本来就低频；
         // 重复按的"下一支"原地推进、不换格，所以不走这里。
-        if ((!repeat || switching) && (shareGroups.isNotEmpty() || auxShareGroups.isNotEmpty()) && follows.isNotEmpty()) {
-            // 主屏组、副屏组都要查：两块根上的成员被墙板/点歌机分到不同格子，都得回退整屏重建
-            val broken = (shareGroups.values + auxShareGroups.values)
+        if ((!repeat || switching) && (shareGroups.isNotEmpty() || auxShareGroups.isNotEmpty() || aux2ShareGroups.isNotEmpty()) && follows.isNotEmpty()) {
+            // 各段的组都要查：每块根上的成员被墙板/点歌机分到不同格子，都得回退整屏重建
+            val broken = (shareGroups.values + auxShareGroups.values + aux2ShareGroups.values)
                 .any { grp -> grp.members.map { resolved[it] }.distinct().size > 1 }
             if (broken) {
                 logToFile("${noun}触发 ${describeSource(source)} 会让共享解码组的成员分家，回退全量重建", "INFO", cat, "REBUILD")
@@ -4989,6 +5029,8 @@ class MainActivity : AppCompatActivity() {
         }
         defaultNetCallback = null
         dismissAuxPresentation()
+        dismissAux2Presentation()
+        dismissBand0Presentation()
         // mqttHandler 上挂着窗口启播、rev 记账、重连倒计时、进度条刷新，全部按"界面还在"写的，
         // 必须在 releaseAllWindows 之前清空，否则播放器 release 后仍有 post 排队进来
         mqttHandler.removeCallbacksAndMessages(null)
@@ -6480,8 +6522,8 @@ class MainActivity : AppCompatActivity() {
                 put("name", "窗口1")
                 put("x", 0)
                 put("y", 0)
-                // 组合画布的房间没配窗：默认窗只铺主区，别横跨整幅组合画布（副屏那边留空）
-                put("width", if (combinedCanvas) mainRegionW() else designW)
+                // 组合画布的房间没配窗：默认窗只铺主区，别横跨整幅组合画布（副屏那边留空）；三路档只铺左段
+                put("width", if (threeBandCanvas) bandStrip(0)[2] else if (combinedCanvas) mainRegionW() else designW)
                 put("height", designH)
                 put("zIndex", 1)
                 put("content", defaultContent)
@@ -6500,9 +6542,9 @@ class MainActivity : AppCompatActivity() {
                 // 播哪一格先解析出来：同格 ≥2 扇要在起播放器之前就认成一组，等各路解码各建好了再合就晚了
                 PlanWindow(winId, w, content, resolveWindowFolder(scenes, content, winId))
             }
-            // 副屏关着（demo window 不在）：按设计口径归副屏的窗口先不建 —— 那块屏没亮，建了也只在
-            // 主屏外空转一解码器。配置照记（签名/窗口名），副屏回来时热插拔会整屏重建补上。
-            val livePlan = if (auxRoot == null) plan.filter { !auxDesigned(it.win) } else plan
+            // 那块屏没在渲染（外接屏缺席）：按设计口径归那一段的窗口先不建 —— 建了也只在没亮的屏上空转一解码器。
+            // 配置照记（签名/窗口名），屏回来时热插拔会整屏重建补上。
+            val livePlan = plan.filter { bandRoot(bandOfWindow(it.win)) != null }
             for (p in plan) {
                 if (p in livePlan) continue
                 windowContentSigs[p.winId] = contentSignature(p.content)
@@ -6510,37 +6552,31 @@ class MainActivity : AppCompatActivity() {
             }
             planFolders = livePlan.mapNotNull { it.folderId }.distinct()
             // 纯色 / HDMI 窗口本来就零解码，不掺进共享组。共享画布长在某一扇窗所属的那块根上，
-            // 所以主屏、副屏各分各的组：副屏那几扇同格只起一路，不在 Presentation 里再解一遍同一格
+            // 所以每一段各分各的组：同一格在几段各有一组，每段那几扇同格只起一路
             val videoPlan = livePlan.filter { isVideoContentType(it.content) && it.folderId != null }
-            val groupsByFolder = videoPlan.filter { !auxDesigned(it.win) }
-                .groupBy { it.folderId!! }
-                .filterValues { it.size >= 2 }
-            val auxGroupsByFolder = videoPlan.filter { auxDesigned(it.win) }
-                .groupBy { it.folderId!! }
-                .filterValues { it.size >= 2 }
+            val groupsByBand: Map<Int, Map<String, List<PlanWindow>>> = (0..2).associateWith { b ->
+                videoPlan.filter { bandOfWindow(it.win) == b }
+                    .groupBy { it.folderId!! }
+                    .filterValues { it.size >= 2 }
+            }
             // 组的画布放在"该组最上层那扇成员"原来的 z 位置：下面的窗口照常透出来，
             // 被并集矩形盖到的别组窗口则按这一层的 z 被压过去（共享解码的唯一取舍，见 ShareCanvasView）
-            // 只记组成员的下标：不是为了成员的窗（主/副另一块根上的同格窗）排在更后面也不能把建组的位置顶走
-            val lastIdxOfGroup = HashMap<String, Int>()
-            val lastAuxIdxOfGroup = HashMap<String, Int>()
+            // 只记组成员的下标：不是为了成员的窗（另一块根上的同格窗）排在更后面也不能把建组的位置顶走
+            val lastIdxOfGroup = HashMap<Pair<Int, String>, Int>()
             for ((idx, p) in livePlan.withIndex()) {
                 val fk = p.folderId ?: continue
-                if (groupsByFolder[fk]?.any { it.winId == p.winId } == true) lastIdxOfGroup[fk] = idx
-                if (auxGroupsByFolder[fk]?.any { it.winId == p.winId } == true) lastAuxIdxOfGroup[fk] = idx
+                val b = bandOfWindow(p.win)
+                if (groupsByBand[b]?.get(fk)?.any { it.winId == p.winId } == true) lastIdxOfGroup[b to fk] = idx
             }
             for ((idx, p) in livePlan.withIndex()) {
                 val fk = p.folderId
-                // 只看"这一扇是不是组成员"，不能只看格子名：同一格可能在两块根上各有一组（主屏一组、
-                // 副屏一组），按名字跳会把另一块根上的窗整扇漏建（无视图、无播放器，永远黑）
+                // 只看"这一扇是不是组成员"，不能只看格子名：同一格可能在几块根上各有一组（主屏一组、
+                // 副屏一组、三路档右段一组），按名字跳会把另一块根上的窗整扇漏建（无视图、无播放器，永远黑）
                 if (fk != null) {
-                    val mainItems = groupsByFolder[fk]
-                    if (mainItems != null && mainItems.any { it.winId == p.winId }) {
-                        if (lastIdxOfGroup[fk] == idx) createShareGroup(fk, mainItems, aux = false)
-                        continue
-                    }
-                    val auxItems = auxGroupsByFolder[fk]
-                    if (auxItems != null && auxItems.any { it.winId == p.winId }) {
-                        if (lastAuxIdxOfGroup[fk] == idx) createShareGroup(fk, auxItems, aux = true)
+                    val b = bandOfWindow(p.win)
+                    val grpItems = groupsByBand[b]?.get(fk)
+                    if (grpItems != null && grpItems.any { it.winId == p.winId }) {
+                        if (lastIdxOfGroup[b to fk] == idx) createShareGroup(fk, grpItems, b)
                         continue
                     }
                 }
@@ -6620,18 +6656,22 @@ class MainActivity : AppCompatActivity() {
         }
         // 同格 ≥2 扇才成组：组按"成员构成"比对，不按格子名 —— 墙板换格/勾了跟随是同一组人整组换到另一格，
         // 解码路数与画布都不变，原地换清单就够；只有成员增删（含两组并到一格）才必须重建。
-        // 口径与 createWindowsForScenes 一致：主屏、副屏各按自己那块根分组，两个表各比各的。
-        val videoPlan = plan.filter { isVideoContentType(it.content) && it.folderId != null }
-        val desiredGroups = videoPlan.filter { !auxDesigned(it.win) }
-            .groupBy { it.folderId!! }.filterValues { it.size >= 2 }
-            .mapValues { entry -> entry.value.map { it.winId }.toSet() }
-        // 副屏没在渲染时那几扇窗根本没建（见 createWindowsForScenes 的 livePlan 过滤），期望值也得是空：
+        // 口径与 createWindowsForScenes 一致：每一段按自己那块根分组，各表各比各的。
+        // 某段屏没在渲染时那几扇窗根本没建（见 createWindowsForScenes 的 livePlan 过滤），期望值也得是空：
         // 否则每次 update_windows 都以为组缺了，白走整屏重建
-        val desiredAuxGroups: Map<String, Set<String>> = if (auxRoot == null) emptyMap() else videoPlan.filter { auxDesigned(it.win) }
-            .groupBy { it.folderId!! }.filterValues { it.size >= 2 }
-            .mapValues { entry -> entry.value.map { it.winId }.toSet() }
+        val videoPlan = plan.filter { isVideoContentType(it.content) && it.folderId != null }
+        fun desiredFor(b: Int): Map<String, Set<String>> {
+            if (bandRoot(b) == null) return emptyMap()
+            return videoPlan.filter { bandOfWindow(it.win) == b }
+                .groupBy { it.folderId!! }.filterValues { it.size >= 2 }
+                .mapValues { entry -> entry.value.map { it.winId }.toSet() }
+        }
+        val desiredGroups = desiredFor(0)
+        val desiredAuxGroups = desiredFor(1)
+        val desiredAux2Groups = desiredFor(2)
         if (shareGroups.values.map { it.members.toSet() }.toSet() != desiredGroups.values.toSet()) return false
         if (auxShareGroups.values.map { it.members.toSet() }.toSet() != desiredAuxGroups.values.toSet()) return false
+        if (aux2ShareGroups.values.map { it.members.toSet() }.toSet() != desiredAux2Groups.values.toSet()) return false
         // 构成相同但格子换了：先把组名对齐（目标格已被别组占着就回退，换名等于并组，画布合不了）
         for ((folderKey, winIds) in desiredGroups) {
             val grp = winShareGroup[winIds.first()] ?: continue
@@ -6648,6 +6688,14 @@ class MainActivity : AppCompatActivity() {
             auxShareGroups.remove(grp.folderKey)
             grp.folderKey = folderKey
             auxShareGroups[folderKey] = grp
+        }
+        for ((folderKey, winIds) in desiredAux2Groups) {
+            val grp = winShareGroup[winIds.first()] ?: continue
+            if (grp.folderKey == folderKey) continue
+            if (aux2ShareGroups.containsKey(folderKey)) return false
+            aux2ShareGroups.remove(grp.folderKey)
+            grp.folderKey = folderKey
+            aux2ShareGroups[folderKey] = grp
         }
 
         val settingsChanged = playSettingsJson(scenes) != appliedPlaySettingsJson
@@ -6930,7 +6978,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         // 共享解码组按全组最新几何重排画面（并集矩形 + 每扇窗自己的矩形）；主屏、副屏两块根一起
-        for (fk in (shareGroups.keys + auxShareGroups.keys).toSet()) refreshShareGroup(fk)
+        for (fk in (shareGroups.keys + auxShareGroups.keys + aux2ShareGroups.keys).toSet()) refreshShareGroup(fk)
         // 窗口几何/透明度和落点账都换了：LOGO 层按新的窗矩形与 play_settings 重排一次
         refreshLogoLayer(scenes)
         // 窗口几何变了，窗口正中的运维面板跟着挪
@@ -7043,7 +7091,11 @@ class MainActivity : AppCompatActivity() {
         val root = rootForWindow(w) ?: return
         root.addView(container, params)
         // 全关黑布必须留在最上层：重建时新窗口是后加进来的，会把盖布压到下面
-        if (root === auxRoot) auxPanelBlackout?.bringToFront() else panelBlackout?.bringToFront()
+        when (root) {
+            auxRoot -> auxPanelBlackout?.bringToFront()
+            aux2Root -> aux2PanelBlackout?.bringToFront()
+            else -> panelBlackout?.bringToFront()
+        }
         windowViews[winId] = container
         windowContentSigs[winId] = contentSignature(content)
         windowNames[winId] = w.optString("name", "")
@@ -7053,7 +7105,7 @@ class MainActivity : AppCompatActivity() {
         // 特效旋转/缩放叠在窗口容器上：新窗要按当前特效账补一次（窗口重建后重放）
         container.post { applyFxTransforms() }
         val cr = cropRect(w)
-        Log.d(TAG, "创建窗口: id=$winId type=$type size=${width}x${height} pos=($x,$y)${if (root === auxRoot) " [副屏]" else ""} opacity=$opacity brightness=$effB flip=${w.optString("flip","none")} rot=${w.optInt("rotation",0)} crop=(${cr[0]},${cr[1]},${cr[2]},${cr[3]})")
+        Log.d(TAG, "创建窗口: id=$winId type=$type size=${width}x${height} pos=($x,$y)${when (root) { auxRoot -> " [副屏]"; aux2Root -> " [三路]"; else -> "" }} opacity=$opacity brightness=$effB flip=${w.optString("flip","none")} rot=${w.optInt("rotation",0)} crop=(${cr[0]},${cr[1]},${cr[2]},${cr[3]})")
     }
 
     /**
@@ -7074,9 +7126,11 @@ class MainActivity : AppCompatActivity() {
         val container: FrameLayout,
         val canvas: ShareCanvasView,
         val members: List<String>,
-        /** true = 画布长在副屏那块根（Presentation）上，不是主屏 flSurface */
-        val aux: Boolean = false
-    )
+        /** 画布长在哪一段的根上：0=主根（三路档为 band0 Presentation），1=副屏 auxRoot，2=三路档右段 aux2Root */
+        val band: Int = 0
+    ) {
+        val aux: Boolean get() = band == 1
+    }
 
     /** 这扇窗的内容是不是真素材轮播 —— 只有它谈得上共享解码（纯色/HDMI 本来就不起解码器）。
      *  口径与原地应用共用 isVideoContentSig：两处各判各的会漏掉 "VIDEO_INPUT" 这种别名 */
@@ -7086,14 +7140,23 @@ class MainActivity : AppCompatActivity() {
      * 建一个共享解码单元：同格 ≥2 扇窗只起一路播放器，其余窗口既不建 TextureView 也不建播放器。
      * 只在 applySceneConfigs（全量重建）里调用：组成员变化必然伴随窗口增删或内容变化，那两种都算结构变化，
      * 轻量路径一律回退到这里，所以 update_windows 永远不必改组的构成。
-     * @param aux true = 这帮成员在副屏那块根上（Presentation），画布挂 auxRoot、成员几何按副屏像素换算
-     * （windowGeom 自己认根），与主屏的同格组各自独立 —— 两块屏上各有一路解码，不再按窗数翻倍。
+     * @param band 这帮成员属于哪一段的根（0 主根 / 1 副屏 / 2 三路档右段），画布挂 bandRoot(band)、成员几何按那段像素换算
+     * （windowGeom 自己认根），各段的同格组各自独立 —— 每段屏上各有一路解码，不再按窗数翻倍。
      * 只能在主线程调用（addView + 建播放器）。
      */
-    private fun createShareGroup(folderId: String, items: List<PlanWindow>, aux: Boolean) {
-        val root = if (aux) auxRoot else flSurface
+    private fun shareGroupsOf(band: Int): MutableMap<String, ShareGroup> = when (band) {
+        1 -> auxShareGroups
+        2 -> aux2ShareGroups
+        else -> shareGroups
+    }
+
+    private fun shareGroupTables(): List<MutableMap<String, ShareGroup>> = listOf(shareGroups, auxShareGroups, aux2ShareGroups)
+
+    private fun createShareGroup(folderId: String, items: List<PlanWindow>, band: Int) {
+        val aux = band == 1
+        val root = bandRoot(band)
         if (root == null) {
-            // 副屏刚被拔掉/演示窗口没起来：这几扇窗这一轮不建，等副屏回来热插拔整屏重建补上
+            // 那块外接屏刚被拔掉/演示窗口没起来：这几扇窗这一轮不建，等屏回来热插拔整屏重建补上
             for (p in items) {
                 windowContentSigs[p.winId] = contentSignature(p.content)
                 windowNames[p.winId] = p.win.optString("name", "")
@@ -7108,9 +7171,9 @@ class MainActivity : AppCompatActivity() {
         container.addView(canvas, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         root.addView(container, FrameLayout.LayoutParams(1, 1).apply { gravity = Gravity.TOP or Gravity.START })
-        (if (aux) auxPanelBlackout else panelBlackout)?.bringToFront()
-        val grp = ShareGroup(folderId, leaderId, container, canvas, ids, aux)
-        (if (aux) auxShareGroups else shareGroups)[folderId] = grp
+        (if (band == 2) aux2PanelBlackout else if (aux) auxPanelBlackout else panelBlackout)?.bringToFront()
+        val grp = ShareGroup(folderId, leaderId, container, canvas, ids, band)
+        shareGroupsOf(band)[folderId] = grp
         for (winId in ids) winShareGroup[winId] = grp
         // 一路解码器喂一块画布。解码端的 Surface 要等画布拿到 TextureView 的 st、建好 GL 上下文
         // 才诞生（比这里晚），所以交接走回调；素材分辨率变了（4K 混 1080p）由 VideoSize 回调报给
@@ -7134,7 +7197,7 @@ class MainActivity : AppCompatActivity() {
             videoSurfaces[p.winId] = VideoSurface(container, canvas, p.win, PlaySettings())
         }
         refreshShareGroup(folderId)
-        logToFile("同格 $folderId ${if (aux) "[副屏] " else ""}共享解码：${ids.size} 扇窗只起 1 路播放器" +
+        logToFile("同格 $folderId ${if (aux) "[副屏] " else if (band == 2) "[三路] " else ""}共享解码：${ids.size} 扇窗只起 1 路播放器" +
             "（基准 $leaderId，成员 ${ids.joinToString("、")}）", "INFO", "WINDOW", "CREATE")
     }
 
@@ -7144,9 +7207,10 @@ class MainActivity : AppCompatActivity() {
      * 不必回退重建）。只能在主线程调用（读窗口配置、写 LayoutParams）。
      */
     private fun refreshShareGroup(folderKey: String) {
-        // 同一格可能主、副各有一组：两边都要按各自根上的最新几何重排
+        // 同一格可能几段各有一组：每张表都按各自根上的最新几何重排
         shareGroups[folderKey]?.let { refreshGroupCanvas(it) }
         auxShareGroups[folderKey]?.let { refreshGroupCanvas(it) }
+        aux2ShareGroups[folderKey]?.let { refreshGroupCanvas(it) }
     }
 
     private fun refreshGroupCanvas(grp: ShareGroup) {
@@ -7201,8 +7265,8 @@ class MainActivity : AppCompatActivity() {
      * 但线程与 EGL 得在这里收干净，否则每次重建漏一条线程。
      */
     private fun destroyShareGroups() {
-        if (shareGroups.isEmpty() && auxShareGroups.isEmpty()) return
-        for (grp in shareGroups.values.toList() + auxShareGroups.values.toList()) {
+        if (shareGroups.isEmpty() && auxShareGroups.isEmpty() && aux2ShareGroups.isEmpty()) return
+        for (grp in shareGroups.values.toList() + auxShareGroups.values.toList() + aux2ShareGroups.values.toList()) {
             grp.canvas.shutdown()
             // 按实际父容器摘：主屏组挂 flSurface，副屏组挂 Presentation 的根（那块根可能已经被 dismiss 掉）
             (grp.container.parent as? ViewGroup)?.removeView(grp.container)
@@ -7210,6 +7274,7 @@ class MainActivity : AppCompatActivity() {
         }
         shareGroups.clear()
         auxShareGroups.clear()
+        aux2ShareGroups.clear()
     }
 
     /**
@@ -7350,6 +7415,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 三路输出档：一张横向大画布（宽高比 ≥ 4.5，如 11520×2160）横分三段各走一路 HDMI */
+    private val threeBandCanvas: Boolean get() = designW >= designH * 4.5f
+
+    /** 某一段在基准里占的条带 [x, y, w, h]（三路档等宽三段） */
+    private fun bandStrip(band: Int): IntArray {
+        val bandW = designW / 3
+        val x = if (band >= 2) designW - 2 * bandW else bandW * band
+        return intArrayOf(x, 0, bandW, designH)
+    }
+
+    /** 这扇窗按设计口径归哪一段：三路档按窗口中心 x 落在第几段，整扇归那一路；其余档走老口径（1=副屏带） */
+    private fun bandOfWindow(w: JSONObject): Int {
+        if (threeBandCanvas) {
+            val center = w.optInt("x", 0) + w.optInt("width", designW) / 2
+            return ((center.toLong() * 3) / designW).toInt().coerceIn(0, 2)
+        }
+        return if (auxDesigned(w)) 1 else 0
+    }
+
+    private fun bandRoot(band: Int): FrameLayout? = when (band) {
+        // 三路档左段只在 band0 Presentation 里渲染：演示窗口没起来（本机屏当不了输出）就当缺段，别落回本机主窗根
+        0 -> if (threeBandCanvas) band0Root else flSurface
+        1 -> auxRoot
+        2 -> aux2Root
+        else -> null
+    }
+
+    private fun displayPxOf(d: Display?): IntArray? {
+        if (d == null) return null
+        val dm = DisplayMetrics()
+        d.getRealMetrics(dm)
+        return intArrayOf(dm.widthPixels, dm.heightPixels)
+    }
+
+    /** 某一段所在屏幕的真实像素：该段 Presentation 的 Display；主段兜底本机主屏，副/右段兜底 1080p */
+    private fun bandScreenPx(band: Int): IntArray = when (band) {
+        0 -> displayPxOf(band0Presentation?.display) ?: screenPx()
+        1 -> auxScreenPx()
+        2 -> displayPxOf(aux2Presentation?.display) ?: intArrayOf(1920, 1080)
+        else -> screenPx()
+    }
+
     /** 副屏真实像素（Presentation 的 Display）；拿不到时按 1080p 兜底（与异显档的口径一致） */
     @Suppress("DEPRECATION")
     private fun auxScreenPx(): IntArray {
@@ -7389,9 +7496,8 @@ class MainActivity : AppCompatActivity() {
         combinedCanvas && designW < designH * 3f &&
             w.optInt("x", 0) + w.optInt("width", designW) / 2 >= mainRegionW()
 
-    /** 这扇窗的视图该挂哪个根：副屏窗口进 Presentation，其余都在主根上（窗口面板/LOGO 同口径） */
-    private fun rootForWindow(w: JSONObject): FrameLayout? =
-        if (auxDesigned(w)) auxRoot else flSurface
+    /** 这扇窗的视图该挂哪个根：三路档按段（0/1/2），双屏档副屏窗口进 Presentation，其余都在主根上 */
+    private fun rootForWindow(w: JSONObject): FrameLayout? = bandRoot(bandOfWindow(w))
 
     /** 屏上视图该挂的根和它此刻挂的不一致（副屏接入/移出/关）：结构变化，原地改不出来，必须整屏重建 */
     private fun windowParentMismatch(windows: List<Pair<String, JSONObject>>): Boolean {
@@ -7410,13 +7516,92 @@ class MainActivity : AppCompatActivity() {
     //（2026-11-24 台架 HWC 取证：镜像层与主屏共用 surface，独立 buffer）。
     // 挂一块 Presentation 到那块屏上，系统就不再克隆，副屏由我们自己画：房间基准右带 → 副屏满屏。
 
-    /** 主线程：按当前基准/副屏状态开或关 Presentation，返回"现在是否有副屏在渲染" */
+    /** 开一块外接屏的 Presentation，返回 (演示窗口, 黑底根)；失败返回 null 并记日志 */
+    @Suppress("DEPRECATION")
+    private fun openBandPresentation(target: Display, label: String, tag: String): Pair<Presentation, FrameLayout>? {
+        return try {
+            val root = FrameLayout(this)
+            root.setBackgroundColor(Color.BLACK)
+            val p = Presentation(this, target, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            p.setContentView(root)
+            p.setCancelable(false)
+            p.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+            p.show()
+            val dmx = DisplayMetrics()
+            target.getRealMetrics(dmx)
+            logToFile("${label}已开：display ${target.displayId} ${target.name} ${dmx.widthPixels}×${dmx.heightPixels}",
+                "INFO", "WINDOW", tag)
+            p to root
+        } catch (e: Exception) {
+            Log.e(TAG, "${label}打开失败: ${e.message}")
+            logToFile("${label}打开失败：${e.message}", "WARN", "WINDOW", tag)
+            null
+        }
+    }
+
+    /** 主线程：按当前基准/副屏状态开或关 Presentation，返回"现在是否有外接屏在渲染" */
+    @Suppress("DEPRECATION")
     private fun syncAuxPresentation(): Boolean {
         if (!combinedCanvas) {
             dismissAuxPresentation()
+            dismissBand0Presentation()
+            dismissAux2Presentation()
             return false
         }
         val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return false
+        if (threeBandCanvas) {
+            // 三路档：按 displayId 升序取最多三块外接屏 → 左段 band0（主根）/ 中段 aux / 右段 aux2。
+            // 分类非演示的（RK 的 SF 未必带 FLAG_PRESENTATION）只要亮着也算；缺段就不开那块 Presentation
+            val ext = (dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION).toList() +
+                dm.displays.filter { it.state == Display.STATE_ON }.toList())
+                .filter { it.displayId != Display.DEFAULT_DISPLAY }
+                .distinctBy { it.displayId }
+                .sortedBy { it.displayId }
+            val t0 = ext.getOrNull(0)
+            if (t0 == null) dismissBand0Presentation()
+            else {
+                val k0 = displayKey(t0)
+                if (band0Presentation == null || band0Presentation?.display?.displayId != t0.displayId || band0DisplayKey != k0) {
+                    dismissBand0Presentation()
+                    openBandPresentation(t0, "输出1演示窗口", "BAND0")?.let { (p, root) ->
+                        band0Presentation = p
+                        band0Root = root
+                        band0DisplayKey = k0
+                    }
+                }
+            }
+            val t1 = ext.getOrNull(1)
+            if (t1 == null) dismissAuxPresentation()
+            else {
+                val k1 = displayKey(t1)
+                if (auxPresentation == null || auxPresentation?.display?.displayId != t1.displayId || auxDisplayKey != k1) {
+                    dismissAuxPresentation()
+                    openBandPresentation(t1, "副屏演示窗口", "AUX")?.let { (p, root) ->
+                        auxPresentation = p
+                        auxRoot = root
+                        auxDisplayId = t1.displayId
+                        auxDisplayKey = k1
+                    }
+                }
+            }
+            val t2 = ext.getOrNull(2)
+            if (t2 == null) dismissAux2Presentation()
+            else {
+                val k2 = displayKey(t2)
+                if (aux2Presentation == null || aux2Presentation?.display?.displayId != t2.displayId || aux2DisplayKey != k2) {
+                    dismissAux2Presentation()
+                    openBandPresentation(t2, "输出3演示窗口", "AUX2")?.let { (p, root) ->
+                        aux2Presentation = p
+                        aux2Root = root
+                        aux2DisplayId = t2.displayId
+                        aux2DisplayKey = k2
+                    }
+                }
+            }
+            return ext.isNotEmpty()
+        }
+        dismissBand0Presentation()
+        dismissAux2Presentation()
         // 优先取系统归为"演示显示"的非默认屏；分类为空时退回"任何亮着的非默认屏"——
         // 异显档的 eDP 在 RK 的 SF 里未必带 FLAG_PRESENTATION，只认分类会漏掉它，副屏退回克隆
         val target = dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
@@ -7430,32 +7615,20 @@ class MainActivity : AppCompatActivity() {
         val targetKey = displayKey(target)
         if (cur != null && cur.display.displayId == target.displayId && auxDisplayKey == targetKey) return true
         dismissAuxPresentation()
-        return try {
-            val root = FrameLayout(this)
-            root.setBackgroundColor(Color.BLACK)
-            val p = Presentation(this, target, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-            p.setContentView(root)
-            p.setCancelable(false)
-            p.window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-            p.show()
-            auxPresentation = p
-            auxRoot = root
-            auxDisplayId = target.displayId
-            auxDisplayKey = targetKey
-            val px = auxScreenPx()
-            logToFile("副屏演示窗口已开：display ${target.displayId} ${target.name} ${px[0]}×${px[1]}",
-                "INFO", "WINDOW", "AUX")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "副屏演示窗口打开失败: ${e.message}")
-            logToFile("副屏演示窗口打开失败：${e.message}", "WARN", "WINDOW", "AUX")
+        val opened = openBandPresentation(target, "副屏演示窗口", "AUX")
+        if (opened == null) {
             auxPresentation = null
             auxRoot = null
             auxPanelBlackout = null
             auxDisplayId = -1
             auxDisplayKey = ""
-            false
+            return false
         }
+        auxPresentation = opened.first
+        auxRoot = opened.second
+        auxDisplayId = target.displayId
+        auxDisplayKey = targetKey
+        return true
     }
 
     /** 收掉 Presentation（基准不再是双屏 / 外屏移出 / 进程收摊）：副屏窗口随视图一起没，交给调用方先释放窗口 */
@@ -7472,6 +7645,39 @@ class MainActivity : AppCompatActivity() {
         auxDisplayKey = ""
         val p = auxPresentation ?: return
         auxPresentation = null
+        try { p.dismiss() } catch (e: Exception) {}
+    }
+
+    /** 收掉左段（三路档主根）Presentation：主根上的层随根作废，口径同副屏 */
+    private fun dismissBand0Presentation() {
+        if (band0Presentation == null && band0Root == null && band0DisplayKey.isEmpty()) return
+        dropLogoLayer(logoMain)
+        stopGiftOn(band0Root, giftMain)
+        panelBlackout = null
+        fxStrobeMain = null
+        fxCurtainMain = null
+        fxColorMain = null
+        band0Root = null
+        band0DisplayKey = ""
+        val p = band0Presentation ?: return
+        band0Presentation = null
+        try { p.dismiss() } catch (e: Exception) {}
+    }
+
+    /** 收掉右段（aux2）Presentation：口径同副屏 */
+    private fun dismissAux2Presentation() {
+        if (aux2Presentation == null && aux2Root == null && aux2DisplayKey.isEmpty()) return
+        dropLogoLayer(logoAux2)
+        stopGiftOn(aux2Root, giftAux2)
+        aux2PanelBlackout = null
+        fxStrobeAux2 = null
+        fxCurtainAux2 = null
+        fxColorAux2 = null
+        aux2Root = null
+        aux2DisplayId = -1
+        aux2DisplayKey = ""
+        val p = aux2Presentation ?: return
+        aux2Presentation = null
         try { p.dismiss() } catch (e: Exception) {}
     }
 
@@ -7494,14 +7700,16 @@ class MainActivity : AppCompatActivity() {
         return "${display.displayId}:${size.x}x${size.y}:${display.rotation}:${display.refreshRate}"
     }
 
-    /** 主线程：副屏状态变了（接入/移出/尺寸变率变化）就重开演示窗口并整屏重建 */
+    /** 主线程：外接屏状态变了（接入/移出/尺寸变率变化）就重开演示窗口并整屏重建 */
     private fun onAuxDisplaysChanged(why: String) {
         if (exited) return
-        val before = auxDisplayKey
+        val before = "$band0DisplayKey|$auxDisplayKey|$aux2DisplayKey"
+        val beforeOn = band0DisplayKey.isNotEmpty() || auxDisplayKey.isNotEmpty() || aux2DisplayKey.isNotEmpty()
         val mainBefore = screenPx().joinToString("x")
         val on = syncAuxPresentation()
-        if (before == auxDisplayKey && mainBefore == screenPx().joinToString("x") &&
-            (before.isNotEmpty()) == on) return
+        val after = "$band0DisplayKey|$auxDisplayKey|$aux2DisplayKey"
+        if (before == after && mainBefore == screenPx().joinToString("x") &&
+            beforeOn == on) return
         logToFile("副屏状态变化（$why）：${if (on) "已接入，按新配置重建画面" else "已断开，副屏窗口暂不渲染（主屏保持主区）"}",
             "INFO", "WINDOW", "AUX")
         val cached = appliedScenes ?: prefs.getString("scenes_json", null)?.let {
@@ -7517,6 +7725,7 @@ class MainActivity : AppCompatActivity() {
      * 例外只有老 7680 切片档（宽高比 ≥3）：那个档位主口物理上扫的是右半，保留右半口径。
      */
     private fun canvasView(screen: IntArray = screenPx()): IntArray {
+        if (threeBandCanvas) return intArrayOf(0, 0, designW, designH)
         val band = auxBand()
         if (band != null) return intArrayOf(0, 0, band[0], designH)
         if (!combinedCanvas) return intArrayOf(0, 0, designW, designH)
@@ -7537,6 +7746,11 @@ class MainActivity : AppCompatActivity() {
      */
     private fun windowGeom(w: JSONObject): IntArray {
         val screen = screenPx()
+        if (threeBandCanvas) {
+            // 三路档：窗口中心 x 定段，整扇按该段条带与那块屏真实像素换算
+            val b = bandOfWindow(w)
+            return geomIn(w, bandStrip(b), bandScreenPx(b))
+        }
         val band = auxBand()
         if (band != null) {
             // 副屏窗口按副屏真实像素换算；主屏窗口只认左半（[0,0,mainW,designH]），两轴各算各的
@@ -7982,14 +8196,14 @@ class MainActivity : AppCompatActivity() {
         // 组名不跟着换，下一次配置落地就会拿旧名跟新解析比，误判成结构变化 → 整屏重建（白漏一份 dma-buf）。
         // 目标格已被另一组占着则维持原名（换名等于并组），留给下次配置落地按新分组重建。
         if (grp != null && grp.folderKey != folderId) {
-            // 组住在自己那块根上：查名占位、换名都得落在对应的那张表（主屏/副屏各一张）
-            val tbl = if (grp.aux) auxShareGroups else shareGroups
+            // 组住在自己那块根上：查名占位、换名都得落在对应的那张表（各段各一张）
+            val tbl = shareGroupsOf(grp.band)
             if (!tbl.containsKey(folderId)) {
                 val from = grp.folderKey
                 tbl.remove(from)
                 grp.folderKey = folderId
                 tbl[folderId] = grp
-                logToFile("共享解码组 ${grp.members.size} 扇窗${if (grp.aux) "[副屏] " else ""}整组换格：$from → $folderId",
+                logToFile("共享解码组 ${grp.members.size} 扇窗${if (grp.aux) "[副屏] " else if (grp.band == 2) "[三路] " else ""}整组换格：$from → $folderId",
                     "INFO", "WINDOW", "SHARE")
             }
         }
@@ -8526,9 +8740,10 @@ class MainActivity : AppCompatActivity() {
         windowContentSigs.clear()
         windowNames.clear()
         windowConfigForOverlay.clear()
-        // 窗口都没了，LOGO 层也就没有落点（两块根一起暂停解码，播放器实例留着等重建复用）
+        // 窗口都没了，LOGO 层也就没有落点（各块根一起暂停解码，播放器实例留着等重建复用）
         hideLogoLayer(logoMain)
         hideLogoLayer(logoAux)
+        hideLogoLayer(logoAux2)
         // 窗口没了，窗口正中那些面板一并摘掉；状态文字退回整屏居中面板（退出到桌面时就是它）
         refreshWindowStatusOverlays()
         // 屏上已经没有窗口了，"已应用配置"的指纹必须一起作废：
@@ -8834,7 +9049,7 @@ class MainActivity : AppCompatActivity() {
             }
             panelBlackout = v
             v.bringToFront()
-            // 副屏同口径：全关时那边也盖黑，两块屏一起黑下去才叫"全关"
+            // 其余各段同口径：全关时那边也盖黑，几块屏一起黑下去才叫"全关"
             auxRoot?.let { ar ->
                 val av = auxPanelBlackout ?: View(this).apply {
                     setBackgroundColor(Color.BLACK)
@@ -8844,11 +9059,22 @@ class MainActivity : AppCompatActivity() {
                 auxPanelBlackout = av
                 av.bringToFront()
             }
+            aux2Root?.let { ar ->
+                val av = aux2PanelBlackout ?: View(this).apply {
+                    setBackgroundColor(Color.BLACK)
+                    ar.addView(this, FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+                aux2PanelBlackout = av
+                av.bringToFront()
+            }
         } else {
             panelBlackout?.let { root.removeView(it) }
             panelBlackout = null
             auxPanelBlackout?.let { auxRoot?.removeView(it) }
             auxPanelBlackout = null
+            aux2PanelBlackout?.let { aux2Root?.removeView(it) }
+            aux2PanelBlackout = null
         }
         // 全关与特效黑幕是取 max 合成的：墙板这边一翻，特效幕布的有效 alpha 也跟着变（全关期间恒 1）
         updateFxCurtains()
@@ -8867,6 +9093,7 @@ class MainActivity : AppCompatActivity() {
         val mono = fxColorCode == FxColor.MONO.code
         applyMonoEffect(flSurface, mono)
         applyMonoEffect(auxRoot, mono)
+        applyMonoEffect(aux2Root, mono)
         val argb = when (fxColorCode) {
             FxColor.RED.code -> Color.argb(255, 255, 45, 45)
             FxColor.ICE_BLUE.code -> Color.argb(255, 121, 220, 255)
@@ -8875,8 +9102,57 @@ class MainActivity : AppCompatActivity() {
             FxColor.GOLD.code -> Color.argb(255, 255, 208, 46)
             else -> 0
         }
-        applyFxColorLayer(flSurface, true, argb)
-        applyFxColorLayer(auxRoot, false, argb)
+        applyFxColorLayer(flSurface, 0, argb)
+        applyFxColorLayer(auxRoot, 1, argb)
+        applyFxColorLayer(aux2Root, 2, argb)
+    }
+
+    private fun logoOfBand(band: Int): LogoLayer = when (band) {
+        1 -> logoAux
+        2 -> logoAux2
+        else -> logoMain
+    }
+
+    private fun bandColorLayer(band: Int): View? = when (band) {
+        1 -> fxColorAux
+        2 -> fxColorAux2
+        else -> fxColorMain
+    }
+
+    private fun setBandColorLayer(band: Int, v: View?) {
+        when (band) {
+            1 -> fxColorAux = v
+            2 -> fxColorAux2 = v
+            else -> fxColorMain = v
+        }
+    }
+
+    private fun bandStrobeLayer(band: Int): View? = when (band) {
+        1 -> fxStrobeAux
+        2 -> fxStrobeAux2
+        else -> fxStrobeMain
+    }
+
+    private fun setBandStrobeLayer(band: Int, v: View?) {
+        when (band) {
+            1 -> fxStrobeAux = v
+            2 -> fxStrobeAux2 = v
+            else -> fxStrobeMain = v
+        }
+    }
+
+    private fun bandCurtainLayer(band: Int): View? = when (band) {
+        1 -> fxCurtainAux
+        2 -> fxCurtainAux2
+        else -> fxCurtainMain
+    }
+
+    private fun setBandCurtainLayer(band: Int, v: View?) {
+        when (band) {
+            1 -> fxCurtainAux = v
+            2 -> fxCurtainAux2 = v
+            else -> fxCurtainMain = v
+        }
     }
 
     private fun applyMonoEffect(view: View?, on: Boolean) {
@@ -8904,14 +9180,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyFxColorLayer(root: FrameLayout?, isMain: Boolean, argb: Int) {
+    private fun applyFxColorLayer(root: FrameLayout?, band: Int, argb: Int) {
         if (root == null) return
-        val cur = if (isMain) fxColorMain else fxColorAux
+        val cur = bandColorLayer(band)
         cur?.let {
             root.removeView(it)
-            if (isMain) fxColorMain = null else fxColorAux = null
+            setBandColorLayer(band, null)
         }
-        val logo = if (isMain) logoMain else logoAux
+        val logo = logoOfBand(band)
         // 点歌窗素材叠层与素材窗同列：五色/黑白要连它一起染（TextureView 才吃 RenderEffect）
         val overlayTint = hdmiMaterialLayers.values.mapNotNull {
             if (it.container.parent === root) it.container else null
@@ -8928,7 +9204,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         v.setBackgroundColor(argb)
-        if (isMain) fxColorMain = v else fxColorAux = v
+        setBandColorLayer(band, v)
     }
 
     /** 灰度 L 与目标色 C 做 max(0, L+C-1)，只作用于素材窗和 LOGO，不染礼物/频闪/黑幕/运维层。 */
@@ -8964,10 +9240,12 @@ class MainActivity : AppCompatActivity() {
         val flash = if (fxStrobeHz > 0f && !panelBlackoutOn && fxStrobeOn) 1f else 0f
         val flashArgb = strobeFlashArgb(effectiveStrobeCode())
         // 亮帧层必须先入场，随后黑色幕置顶，避免闪帧盖住黑场
-        applyFxStrobe(flSurface, true, flash, flashArgb)
-        applyFxStrobe(auxRoot, false, flash, flashArgb)
-        applyFxCurtain(flSurface, true, base)
-        applyFxCurtain(auxRoot, false, base)
+        applyFxStrobe(flSurface, 0, flash, flashArgb)
+        applyFxStrobe(auxRoot, 1, flash, flashArgb)
+        applyFxStrobe(aux2Root, 2, flash, flashArgb)
+        applyFxCurtain(flSurface, 0, base)
+        applyFxCurtain(auxRoot, 1, base)
+        applyFxCurtain(aux2Root, 2, base)
     }
 
     /** 老板口径：DMX 通道 3 驱动的频闪不跟随 PAD 闪色带，只有远端接手的频闪才用选定颜色 */
@@ -8985,13 +9263,13 @@ class MainActivity : AppCompatActivity() {
         else -> Color.WHITE
     }
 
-    private fun applyFxStrobe(root: FrameLayout?, isMain: Boolean, alpha: Float, argb: Int) {
+    private fun applyFxStrobe(root: FrameLayout?, band: Int, alpha: Float, argb: Int) {
         if (root == null) return
-        val cur = if (isMain) fxStrobeMain else fxStrobeAux
+        val cur = bandStrobeLayer(band)
         if (alpha <= 0.001f && fxStrobeHz <= 0f) {
             if (cur != null) {
                 (cur.parent as? ViewGroup)?.removeView(cur)
-                if (isMain) fxStrobeMain = null else fxStrobeAux = null
+                setBandStrobeLayer(band, null)
             }
             return
         }
@@ -9001,7 +9279,7 @@ class MainActivity : AppCompatActivity() {
             root.addView(this, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        if (isMain) fxStrobeMain = v else fxStrobeAux = v
+        setBandStrobeLayer(band, v)
         // 换色只重设一次底色：半个周期改一次背景会让整层重新.invalidate
         if (v.tag != argb) {
             v.setBackgroundColor(argb)
@@ -9012,14 +9290,14 @@ class MainActivity : AppCompatActivity() {
         if (created) applyDebugUi()
     }
 
-    private fun applyFxCurtain(root: FrameLayout?, isMain: Boolean, alpha: Float) {
+    private fun applyFxCurtain(root: FrameLayout?, band: Int, alpha: Float) {
         if (root == null) return
-        val cur = if (isMain) fxCurtainMain else fxCurtainAux
+        val cur = bandCurtainLayer(band)
         // 频闪期间保留视图只改 alpha：每半周期 add/remove 一次会把主线程来回折腾
         if (alpha <= 0.001f && fxStrobeHz <= 0f) {
             if (cur != null) {
                 (cur.parent as? ViewGroup)?.removeView(cur)
-                if (isMain) fxCurtainMain = null else fxCurtainAux = null
+                setBandCurtainLayer(band, null)
             }
             return
         }
@@ -9030,7 +9308,7 @@ class MainActivity : AppCompatActivity() {
             root.addView(this, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
-        if (isMain) fxCurtainMain = v else fxCurtainAux = v
+        setBandCurtainLayer(band, v)
         v.alpha = alpha
         // 新窗口/礼物是后加的，会盖在幕布上面；每帧都顶一次，顺序才不会漂
         v.bringToFront()
@@ -9045,16 +9323,22 @@ class MainActivity : AppCompatActivity() {
         fxColorMain?.bringToFront()
         fxColorAux?.bringToFront()
         giftMain.container?.bringToFront()
+        fxColorAux2?.bringToFront()
         giftAux.container?.bringToFront()
+        giftAux2.container?.bringToFront()
         // 点歌 MV 层在礼物之上、频闪亮帧之下：频闪和黑幕始终压得住点歌画面
         karaoke.container?.bringToFront()
         karaoke.auxContainer?.bringToFront()
+        karaoke.aux2Container?.bringToFront()
         fxStrobeMain?.bringToFront()
         fxStrobeAux?.bringToFront()
+        fxStrobeAux2?.bringToFront()
         panelBlackout?.bringToFront()
         auxPanelBlackout?.bringToFront()
+        aux2PanelBlackout?.bringToFront()
         fxCurtainMain?.bringToFront()
         fxCurtainAux?.bringToFront()
+        fxCurtainAux2?.bringToFront()
         applyDebugUi()
     }
 
@@ -9228,7 +9512,7 @@ class MainActivity : AppCompatActivity() {
         // 一块屏可以同时挂着第一幕/第二幕的窗（台架副屏=A 窗 866150 + B 窗 7433267），
         // 每扇都按自己的幕切，不能每屏只挑一扇；共享组只调基准那一路（跟随窗由它代记账）。
         val all = mutableListOf<Pair<String, Pair<String, String>>>()
-        for (root in listOfNotNull(flSurface, auxRoot).distinct()) {
+        for (root in listOfNotNull(flSurface, auxRoot, aux2Root).distinct()) {
             for (winId in videoSurfaces.keys
                     .filter { rootOfWinView(it) === root && windowPlayers.containsKey(it) }
                     .sorted()) {
@@ -9289,7 +9573,7 @@ class MainActivity : AppCompatActivity() {
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        val roots = listOfNotNull(flSurface, auxRoot).distinct()
+        val roots = listOfNotNull(flSurface, auxRoot, aux2Root).distinct()
         if (roots.isEmpty()) {
             logToFile("素材点播拒绝：主副屏都不在", "WARN", "PLAYBACK", "MATERIAL")
             publishAck(cmdId, false, "CONFLICT")
@@ -9711,14 +9995,16 @@ class MainActivity : AppCompatActivity() {
         // 起不来的那层（没有可见素材窗）才收掉，免得旧礼物留在前台
         val main = startGiftOn(flSurface, giftMain, file)
         val aux = startGiftOn(auxRoot, giftAux, file)
+        val aux2 = startGiftOn(aux2Root, giftAux2, file)
         if (!main && giftMain.player != null) stopGiftOn(flSurface, giftMain)
         if (!aux && giftAux.player != null) stopGiftOn(auxRoot, giftAux)
-        if (!main && !aux) {
+        if (!aux2 && giftAux2.player != null) stopGiftOn(aux2Root, giftAux2)
+        if (!main && !aux && !aux2) {
             logToFile("礼物起播失败：两块屏都没有可见的素材窗", "WARN", "PLAYBACK", "GIFT")
             publishAck(cmdId, false, "CONFLICT")
             return
         }
-        logToFile("礼物起播：$folderKey/$filename（主屏 ${if (main) "有" else "无"}，副屏 ${if (aux) "有" else "无"}）",
+        logToFile("礼物起播：$folderKey/$filename（主屏 ${if (main) "有" else "无"}，副屏 ${if (aux) "有" else "无"}，三路 ${if (aux2) "有" else "无"}）",
             "INFO", "PLAYBACK", "GIFT")
         publishAck(cmdId, true)
     }
@@ -9787,7 +10073,8 @@ class MainActivity : AppCompatActivity() {
         resumeGiftRoots(scenes)
         val layers = listOfNotNull(
             flSurface?.let { it to giftMain },
-            auxRoot?.let { it to giftAux }
+            auxRoot?.let { it to giftAux },
+            aux2Root?.let { it to giftAux2 }
         )
         for ((root, layer) in layers) {
             if (layer.player == null) continue
@@ -9796,14 +10083,15 @@ class MainActivity : AppCompatActivity() {
         }
         // 点歌 MV 层跟着可见窗包络走（换格/重建后不骑在空屏上）；正在播视频才重挂
         if (karaoke.active && karaoke.videoOn) attachKaraokeLayer(true)
-        if (giftMain.player != null || giftAux.player != null ||
-            karaoke.container != null || karaoke.auxContainer != null) restackFxLayers()
+        if (giftMain.player != null || giftAux.player != null || giftAux2.player != null ||
+            karaoke.container != null || karaoke.auxContainer != null || karaoke.aux2Container != null) restackFxLayers()
     }
 
     private fun resumeGiftRoots(scenes: JSONObject? = appliedScenes) {
-        val file = giftMain.file ?: giftAux.file ?: return
+        val file = giftMain.file ?: giftAux.file ?: giftAux2.file ?: return
         if (giftMain.player == null) startGiftOn(flSurface, giftMain, file, scenes)
         if (giftAux.player == null) startGiftOn(auxRoot, giftAux, file, scenes)
+        if (giftAux2.player == null) startGiftOn(aux2Root, giftAux2, file, scenes)
     }
 
     private fun startGiftOn(
@@ -9897,6 +10185,7 @@ class MainActivity : AppCompatActivity() {
     private fun stopAllGifts() {
         stopGiftOn(flSurface, giftMain)
         stopGiftOn(auxRoot, giftAux)
+        stopGiftOn(aux2Root, giftAux2)
     }
 
     // ---------------- 派对点歌（song_play / song_control，契约见 docs/control-actions.md §6） ----------------
@@ -10077,24 +10366,31 @@ class MainActivity : AppCompatActivity() {
         if (!video || mainRoot == null || mainRoot.width <= 0) {
             detachKaraokeLayerSafely()
             detachKaraokeAuxLayerSafely()
+            detachKaraokeAux2LayerSafely()
             return
         }
         val boxes = karaokeWindowBoxes()
         val mainBox: IntArray?
         val auxBox: IntArray?
+        val aux2Box: IntArray?
         if (boxes == null) {
             // 旧口径：没有点歌窗的房型按可见素材窗包络出画面（店铺单屏等）
             mainBox = envelopeOf(giftWindowMembers(mainRoot, appliedScenes))
                 ?: intArrayOf(0, 0, mainRoot.width, mainRoot.height)
             auxBox = null
+            aux2Box = null
         } else {
             mainBox = boxes.firstOrNull { it.first === mainRoot }?.second
             auxBox = auxRoot?.let { r -> boxes.firstOrNull { it.first === r }?.second }
+            aux2Box = aux2Root?.let { r -> boxes.firstOrNull { it.first === r }?.second }
             if (mainBox == null && auxBox == null) {
-                // 点歌窗全部关着：MV 只出声
-                detachKaraokeLayerSafely()
-                detachKaraokeAuxLayerSafely()
-                return
+                if (aux2Box == null) {
+                    // 点歌窗全部关着：MV 只出声
+                    detachKaraokeLayerSafely()
+                    detachKaraokeAuxLayerSafely()
+                    detachKaraokeAux2LayerSafely()
+                    return
+                }
             }
         }
         if (mainBox != null) {
@@ -10141,6 +10437,28 @@ class MainActivity : AppCompatActivity() {
         } else {
             detachKaraokeAuxLayerSafely()
         }
+        val aux2RootNow = aux2Root
+        if (aux2Box != null && aux2RootNow != null) {
+            val container = karaoke.aux2Container?.takeIf { it.parent === aux2RootNow } ?: run {
+                detachKaraokeAux2Layer()
+                val sv = newKaraokeSurfaceView(isAux = true, band = 2)
+                val c = FrameLayout(this).apply { tag = KARAOKE_TAG }
+                c.addView(sv, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                aux2RootNow.addView(c, FrameLayout.LayoutParams(aux2Box[2], aux2Box[3]).apply {
+                    leftMargin = aux2Box[0]
+                    topMargin = aux2Box[1]
+                    gravity = Gravity.TOP or Gravity.START
+                })
+                karaoke.aux2Container = c
+                karaoke.aux2SurfaceView = sv
+                c
+            }
+            applyLayerBox(container, aux2Box)
+            karaokeHandler.post { syncKaraokeMirror() }
+        } else {
+            detachKaraokeAux2LayerSafely()
+        }
         restackFxLayers()
     }
 
@@ -10151,7 +10469,7 @@ class MainActivity : AppCompatActivity() {
     private fun karaokeWindowBoxes(): List<Pair<FrameLayout, IntArray>>? {
         var configured = false
         val boxes = mutableListOf<Pair<FrameLayout, IntArray>>()
-        for (root in listOfNotNull(flSurface, auxRoot).distinct()) {
+        for (root in listOfNotNull(flSurface, auxRoot, aux2Root).distinct()) {
             var minX = Int.MAX_VALUE
             var minY = Int.MAX_VALUE
             var maxX = Int.MIN_VALUE
@@ -10206,14 +10524,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 主/副屏 MV 画布同一张皮：媒体叠层位 + 1080p 固定缓冲；副屏那路由镜像播放器喂画面 */
-    private fun newKaraokeSurfaceView(isAux: Boolean): SurfaceView = SurfaceView(this).apply {
+    private fun newKaraokeSurfaceView(isAux: Boolean, band: Int = 1): SurfaceView = SurfaceView(this).apply {
         setZOrderMediaOverlay(true)
         // 派对 MV 就是 1080p 片源：缓冲钉在片源分辨率，别按 4K 包络开三块大缓冲（台架内存只剩一百多 MB）
         holder.setFixedSize(1920, 1080)
         holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
                 if (isAux) {
-                    karaoke.auxVideoSurface = h.surface
+                    if (band == 2) karaoke.aux2VideoSurface = h.surface else karaoke.auxVideoSurface = h.surface
                     karaokeHandler.post { syncKaraokeMirror() }
                     return
                 }
@@ -10230,9 +10548,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun surfaceDestroyed(h: SurfaceHolder) {
                 if (isAux) {
-                    if (karaoke.auxVideoSurface === h.surface) karaoke.auxVideoSurface = null
-                    val m = karaoke.auxPlayer ?: return
-                    karaokeHandler.post { if (karaoke.auxPlayer === m) m.setVideoSurface(null) }
+                    karaokeAuxSurfaceGone(band, h.surface)
                     return
                 }
                 if (karaoke.videoSurface === h.surface) karaoke.videoSurface = null
@@ -10242,36 +10558,72 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    /** 副屏/右段镜像的 Surface 没了：先记空再让镜像播放器松手（xvj-audio 线程） */
+    private fun karaokeAuxSurfaceGone(band: Int, s: Surface) {
+        if (band == 2) {
+            if (karaoke.aux2VideoSurface === s) karaoke.aux2VideoSurface = null
+            val m = karaoke.aux2Player ?: return
+            karaokeHandler.post { if (karaoke.aux2Player === m) m.setVideoSurface(null) }
+        } else {
+            if (karaoke.auxVideoSurface === s) karaoke.auxVideoSurface = null
+            val m = karaoke.auxPlayer ?: return
+            karaokeHandler.post { if (karaoke.auxPlayer === m) m.setVideoSurface(null) }
+        }
+    }
+
     /**
      * 副屏镜像对账（xvj-audio 线程）：与主路共用一份队列与播放头，画面各自解码、声音只在主路。
      * 换歌/暂停/快进/切歌后由调用点主动对一次，平时 tick 每秒兜底，漂移超容忍值就拖回主路位置。
      */
     private fun syncKaraokeMirror() {
+        val p = karaoke.player
         if (karaoke.auxSurfaceView == null) {
             releaseKaraokeMirror()
-            return
+        } else if (p != null && p.mediaItemCount > 0) {
+            val m = karaoke.auxPlayer ?: buildExoPlayer().also { karaoke.auxPlayer = it }
+            m.repeatMode = p.repeatMode
+            val sameList = m.mediaItemCount == p.mediaItemCount && (0 until p.mediaItemCount).all { i ->
+                m.getMediaItemAt(i).localConfiguration?.uri == p.getMediaItemAt(i).localConfiguration?.uri
+            }
+            if (!sameList) {
+                val items = (0 until p.mediaItemCount).map { p.getMediaItemAt(it) }
+                m.setMediaItems(items, p.currentMediaItemIndex, p.currentPosition)
+                m.prepare()
+            } else if (m.currentMediaItemIndex != p.currentMediaItemIndex ||
+                kotlin.math.abs(m.currentPosition - p.currentPosition) > KARAOKE_MIRROR_DRIFT_MS
+            ) {
+                m.seekTo(p.currentMediaItemIndex, p.currentPosition)
+            }
+            m.playWhenReady = p.playWhenReady
+            val s = karaoke.auxVideoSurface?.takeIf { it.isValid }
+            if (s != null && karaoke.auxSurfaceBound !== s) {
+                m.setVideoSurface(s)
+                karaoke.auxSurfaceBound = s
+            }
         }
-        val p = karaoke.player ?: return
-        if (p.mediaItemCount == 0) return
-        val m = karaoke.auxPlayer ?: buildExoPlayer().also { karaoke.auxPlayer = it }
-        m.repeatMode = p.repeatMode
-        val sameList = m.mediaItemCount == p.mediaItemCount && (0 until p.mediaItemCount).all { i ->
-            m.getMediaItemAt(i).localConfiguration?.uri == p.getMediaItemAt(i).localConfiguration?.uri
-        }
-        if (!sameList) {
-            val items = (0 until p.mediaItemCount).map { p.getMediaItemAt(it) }
-            m.setMediaItems(items, p.currentMediaItemIndex, p.currentPosition)
-            m.prepare()
-        } else if (m.currentMediaItemIndex != p.currentMediaItemIndex ||
-            kotlin.math.abs(m.currentPosition - p.currentPosition) > KARAOKE_MIRROR_DRIFT_MS
-        ) {
-            m.seekTo(p.currentMediaItemIndex, p.currentPosition)
-        }
-        m.playWhenReady = p.playWhenReady
-        val s = karaoke.auxVideoSurface?.takeIf { it.isValid }
-        if (s != null && karaoke.auxSurfaceBound !== s) {
-            m.setVideoSurface(s)
-            karaoke.auxSurfaceBound = s
+        if (karaoke.aux2SurfaceView == null) {
+            releaseKaraokeMirror2()
+        } else if (p != null && p.mediaItemCount > 0) {
+            val m2 = karaoke.aux2Player ?: buildExoPlayer().also { karaoke.aux2Player = it }
+            m2.repeatMode = p.repeatMode
+            val sameList = m2.mediaItemCount == p.mediaItemCount && (0 until p.mediaItemCount).all { i ->
+                m2.getMediaItemAt(i).localConfiguration?.uri == p.getMediaItemAt(i).localConfiguration?.uri
+            }
+            if (!sameList) {
+                val items = (0 until p.mediaItemCount).map { p.getMediaItemAt(it) }
+                m2.setMediaItems(items, p.currentMediaItemIndex, p.currentPosition)
+                m2.prepare()
+            } else if (m2.currentMediaItemIndex != p.currentMediaItemIndex ||
+                kotlin.math.abs(m2.currentPosition - p.currentPosition) > KARAOKE_MIRROR_DRIFT_MS
+            ) {
+                m2.seekTo(p.currentMediaItemIndex, p.currentPosition)
+            }
+            m2.playWhenReady = p.playWhenReady
+            val s2 = karaoke.aux2VideoSurface?.takeIf { it.isValid }
+            if (s2 != null && karaoke.aux2SurfaceBound !== s2) {
+                m2.setVideoSurface(s2)
+                karaoke.aux2SurfaceBound = s2
+            }
         }
     }
 
@@ -10279,6 +10631,13 @@ class MainActivity : AppCompatActivity() {
         val m = karaoke.auxPlayer
         karaoke.auxPlayer = null
         karaoke.auxSurfaceBound = null
+        if (m != null) runCatching { m.setVideoSurface(null); m.release() }
+    }
+
+    private fun releaseKaraokeMirror2() {
+        val m = karaoke.aux2Player
+        karaoke.aux2Player = null
+        karaoke.aux2SurfaceBound = null
         if (m != null) runCatching { m.setVideoSurface(null); m.release() }
     }
 
@@ -10339,6 +10698,35 @@ class MainActivity : AppCompatActivity() {
         karaoke.auxContainer = null
         val m = karaoke.auxPlayer
         karaoke.auxPlayer = null
+        if (m != null) karaokeHandler.post { runCatching { m.setVideoSurface(null); m.release() } }
+    }
+
+    /** 摘三路输出右段（aux2）镜像层：口径同副屏 */
+    private fun detachKaraokeAux2LayerSafely() {
+        val m = karaoke.aux2Player
+        val sv = karaoke.aux2SurfaceView
+        if (m == null || sv == null) {
+            detachKaraokeAux2Layer()
+            return
+        }
+        karaokeHandler.post {
+            if (karaoke.aux2Player === m) m.setVideoSurface(null)
+            karaokeHandler.post {
+                runOnUiThread {
+                    if (karaoke.aux2SurfaceView === sv) detachKaraokeAux2Layer()
+                }
+            }
+        }
+    }
+
+    private fun detachKaraokeAux2Layer() {
+        karaoke.aux2SurfaceView = null
+        karaoke.aux2VideoSurface = null
+        karaoke.aux2SurfaceBound = null
+        karaoke.aux2Container?.let { ((it.parent as? ViewGroup) ?: aux2Root)?.removeView(it) }
+        karaoke.aux2Container = null
+        val m = karaoke.aux2Player
+        karaoke.aux2Player = null
         if (m != null) karaokeHandler.post { runCatching { m.setVideoSurface(null); m.release() } }
     }
 
@@ -10555,6 +10943,7 @@ class MainActivity : AppCompatActivity() {
         karaoke.reviveAt = 0L
         detachKaraokeLayer()
         detachKaraokeAuxLayer()
+        detachKaraokeAux2Layer()
         karaokeTick?.let { karaokeHandler.removeCallbacks(it) }
         karaokeTick = null
         val p = karaoke.player
