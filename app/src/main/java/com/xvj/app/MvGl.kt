@@ -79,6 +79,8 @@ class MvGlRenderer(private val tag: String, private val log: (msg: String, level
             }
             void main() {
                 vec3 c = texture2D(sTex, vTex).rgb;
+                // 与 HdmiGl FRAG 逐行同源；HDMI 版此处多一行 BT.601 limited→full 换算，
+                // MV 片源已是全量程 RGB 不做。其余（噪声/reach/speckle/预乘输出）改动必须两边同步。
                 if (uFeather <= 0.0) {
                     gl_FragColor = vec4(c, 1.0);
                     return;
@@ -110,9 +112,6 @@ class MvGlRenderer(private val tag: String, private val log: (msg: String, level
             -1f,  1f, 0f, 1f,
              1f,  1f, 1f, 1f,
         )
-        /** MV 片源就是 1080p：输入缓冲钉死，别按 4K 包络开大缓冲（台架内存紧） */
-        private const val BUF_W = 1920
-        private const val BUF_H = 1080
     }
 
     private val thread = HandlerThread("xvj-mvgl").apply { start() }
@@ -227,12 +226,14 @@ class MvGlRenderer(private val tag: String, private val log: (msg: String, level
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
             val s = SurfaceTexture(tex)
-            s.setDefaultBufferSize(BUF_W, BUF_H)
+            // 不钉 setDefaultBufferSize：视翰曲库 1080p/4K 片源混合，曾按台架口径钉死 1080p，
+            // 4K 解码帧写进 1080p 几何的缓冲导致 UV 行距错位、画面下半整块发绿（现场 BUG「有时」）。
+            // 缓冲几何交还生产者（MediaCodec 按解码分辨率自定）；台架内存顾虑由上游 LoadControl 兜底。
             s.setOnFrameAvailableListener(SurfaceTexture.OnFrameAvailableListener { drawFrame(true) }, handler)
             st = s
             inputSurface = Surface(s)
             ready = true
-            log("$tag：羽化渲染器就绪（${BUF_W}x${BUF_H} → TextureView）", "INFO")
+            log("$tag：羽化渲染器就绪（输入缓冲几何随解码分辨率 → TextureView）", "INFO")
             return true
         } catch (e: Exception) {
             return fail("初始化异常 ${e.message}")

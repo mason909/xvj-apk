@@ -2064,6 +2064,13 @@ class MainActivity : AppCompatActivity() {
             it.stop()
             wallPanelLink = null
         }
+        // 同抢一个串口节点要吭声：视翰实测 485 墙板落在 /dev/ttyS4，DMX 副板默认节点也是 ttyS4，
+        // 两个读线程各截走一半字节，两路帧都会解析错且都不报错——静默互踩比不开还难查。
+        // 只告警不抢让（谁先开谁在用），现场按这条日志把两个节点错开。
+        if (dmxLink?.path == path) {
+            logToFile("墙板串口冲突：DMX 链路正占着 $path，同口互抢会把两路帧都读坏，请把两者节点错开",
+                "WARN", "WALLPANEL", "CONFIG")
+        }
         wallPanelLink = WallPanelLink(
             path = path,
             baud = baud,
@@ -2282,6 +2289,12 @@ class MainActivity : AppCompatActivity() {
         dmxPrev = null
         dmxLastFrameAtMs = 0L
         dmxLossLogged = false
+        // 与 applyWallPanelEnabled 同一条冲突告警，两个方向都盯：开机恢复是"先墙板后 DMX"，
+        // 云端后开墙板则由那边盯 DMX，任何顺序下同一节点都会留下一条 WARN
+        if (wallPanelLink?.path == path) {
+            logToFile("DMX 串口冲突：墙板链路正占着 $path，同口互抢会把两路帧都读坏，请把两者节点错开",
+                "WARN", "DMX", "CONFIG")
+        }
         dmxLink = DmxLink(
             path = path,
             baud = baud,
@@ -11095,11 +11108,11 @@ class MainActivity : AppCompatActivity() {
         container.layoutParams = params
     }
 
-    /** 主/副屏 MV 画布同一张皮：媒体叠层位 + 1080p 固定缓冲；其余各路那路由镜像播放器喂画面 */
+    /** 主/副屏 MV 画布同一张皮：媒体叠层位，缓冲几何交还解码器；其余各路那路由镜像播放器喂画面 */
     private fun newKaraokeSurfaceView(band: Int): SurfaceView = SurfaceView(this).apply {
         setZOrderMediaOverlay(true)
-        // 派对 MV 就是 1080p 片源：缓冲钉在片源分辨率，别按 4K 包络开三块大缓冲（台架内存只剩一百多 MB）
-        holder.setFixedSize(1920, 1080)
+        // 不调 holder.setFixedSize：视翰曲库 1080p/4K 片源混合，钉死 1080p 会让 4K 歌色度平面错位、下半屏发绿。
+        // SurfaceView 不限制时缓冲几何默认跟随生产者（解码分辨率）；台架内存顾虑由上游 LoadControl 兜底。
         holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
                 karaokeSinkReady(band, h.surface)
@@ -11141,7 +11154,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                attached?.let { gl.detachOutput(it) }
+                attached?.let {
+                    gl.detachOutput(it)
+                    // detachOutput 已等 GL 线程拆掉 EGL 窗口面，再回收这块新建的 Surface 壳，别漏引用
+                    runCatching { it.release() }
+                }
                 attached = null
                 return true
             }
