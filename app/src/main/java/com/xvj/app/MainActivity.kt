@@ -4040,7 +4040,7 @@ class MainActivity : AppCompatActivity() {
      * 实际支持的 action（与服务端发送方一一对应）：
      *   stop                停掉全部播放
      *   exit_desktop        退出到桌面：释放画面并把原厂桌面顶到身前，进程/MQTT 全活着（与 stop 的差别见【A-15】）
-     *   reopen_desktop      唤回画面：root 把自己顶回前台，回到前台那次按 prefs 的 scenes_json 重建
+     *   reopen_desktop      唤回画面：root 把自己顶回前台（无 root 走悬浮窗权限直起，见 bringSelfByOverlay），回到前台那次按 prefs 的 scenes_json 重建
      *   reboot              远程重启整台设备（管理台设备卡「重启设备」；root reboot，无 root 只记日志）
      *   secondary_display   开关副屏（1080/eDP）：写 DRM 状态 + /data/xvj-edp.on 标记，看护按标记保持（见【A-18】）
      *   config              改 mqtt_server / loop（只影响单播放器 player，不影响窗口播放器）
@@ -9284,13 +9284,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     // 【A-15】 退出到桌面与唤回：画面交还给原厂桌面，进程、MQTT 订阅、心跳全部保持
-    // @tag: setExited findDesktop launchDesktop bringSelfByRoot rebuildAfterExit 退出到桌面 唤回
+    // @tag: setExited findDesktop launchDesktop bringSelfByRoot bringSelfByOverlay rebuildAfterExit 退出到桌面 唤回
     // @tag: dispatchTouchEvent registerLeftClick 左键连点 5 下
     //
     // 为什么不是 finishAffinity()：XVJ 现在是默认启动器（HOME），自己 finish 会被系统立刻拉回来，
     // 看着还是"没退"。所以"退出"做成显式把原厂桌面顶到身前 —— 本任务栈退到后面，进程不死，
     // 心跳与 MQTT 照常，云端随时叫得回来。
-    // 回来三条路，全汇到 onResume 那一次补建：云端「唤回画面」（靠 root 把自己顶回前台）、
+    // 回来三条路，全汇到 onResume 那一次补建：云端「唤回画面」（有 root 走 am start，
+    // 没 root 走悬浮窗权限直起前台，见 bringSelfByOverlay）、
     // 现场按 HOME 键（HOME 仍指向 XVJ）、桌面点 XVJ 图标。
     // 镜像里没有别的桌面、或桌面拉起失败 ⇒ 退化成一层纯黑：语义不变，只是看不到桌面。
     // 两个入口共用一套闸门：退出期间 applySceneConfigs（含 update_windows 回落和墙板回全量重建）、
@@ -9479,7 +9480,13 @@ class MainActivity : AppCompatActivity() {
         }
         rebuildOnResume = true
         pendingReopenReason = reason
-        if (!bringSelfByRoot()) {
+        if (!bringSelfByRoot() && !bringSelfByOverlay()) {
+            // 两条路都没走通：把退出态还回去。之前这里直接留着 exited=false，
+            // 下一次「唤回画面」就会撞上"退出状态未变化"被整条吞掉
+            // （2026-12-24 视翰实机：无 root 顶不回来，云端连点唤回桌面纹丝不动）。
+            // 还回去之后，重试唤回或现场按 HOME 键/点图标回来都会重新走这条唤回链。
+            exited = true
+            markExitedFile(true)
             logToFile("唤回（$reason）：没顶回前台，等现场按 HOME 键或点桌面图标", "WARN", "WINDOW", "DESKTOP")
         }
     }
@@ -9508,7 +9515,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * root 把自己顶回前台：后台起 Activity 从 Android 10 起默认被拦，量产镜像带 su 才走得通。
-     * 探不到 root 就返回 false 交给现场按键，不弹框、不重试。
+     * 探不到 root 就返回 false 交给 bringSelfByOverlay / 现场按键，不弹框、不重试。
      * 复用 silentInstallReady 的探测结果（同一条 su 通道，探两次浪费；它那句 OTA 措辞只在首次探测时出现）。
      */
     private fun bringSelfByRoot(): Boolean {
@@ -9522,6 +9529,28 @@ class MainActivity : AppCompatActivity() {
         logToFile("唤回：am start ${if (ok) "已发出" else "失败(code=${r.first}) ${r.second}"}",
             if (ok) "INFO" else "WARN", "WINDOW", "DESKTOP")
         return ok
+    }
+
+    /**
+     * 无 root 机器的唤回兜底：系统对「有悬浮窗权限（SYSTEM_ALERT_WINDOW）的应用」放行后台起 Activity
+     * （Android 10+ 的后台启动豁免）。视翰这类应用侧拿不到 su 的机器靠它把画面叫回来；
+     * 权限没授/系统仍拦下就返回 false，走"等现场按 HOME 键"那条老路。
+     * 类目与 root 路一致带 MAIN+HOME —— 落回 home 栈，现场再按 HOME 键不会起第二个实例。
+     */
+    private fun bringSelfByOverlay(): Boolean {
+        if (!Settings.canDrawOverlays(this)) return false
+        return try {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .setComponent(ComponentName(this, MainActivity::class.java))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            logToFile("唤回：无 root，用悬浮窗权限直接起回前台", "INFO", "WINDOW", "DESKTOP")
+            true
+        } catch (e: Exception) {
+            logToFile("唤回：悬浮窗权限直起前台失败 ${e.message}", "WARN", "WINDOW", "DESKTOP")
+            false
+        }
     }
 
     /** 退出结束后按本机缓存把画面放回去：授权闸门与 restoreCachedScenes 同一口径 */
